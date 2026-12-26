@@ -1,0 +1,43 @@
+# `vidpolish`
+
+Single-command Rust video optimization pipeline for macOS / Apple Silicon recordings (screen captures & OBS talking-head videos).
+
+## What One Command Does
+
+1. **VFR → CFR normalization:** Detects variable frame rate recordings (`r_frame_rate != avg_frame_rate`) and converts cleanly to CFR (`30 fps`, `h264_videotoolbox`, preserving `bt709` color metadata).
+2. **Adaptive audio cleanup & 2-pass `loudnorm`:** Profiles the true 10th-percentile room floor in Rust, applies `highpass`/`lowpass` + floor-tuned `afftdn` (or optional neural `arnndn` with `--denoise rnnoise`) + light voice leveling + gentle downward gate + 2-pass linear EBU R128 loudness normalization (`-15 LUFS`, `-1.5 dBTP`).
+3. **Hybrid silence + filler/stutter cutting:** Combines pure-Rust PCM silence detection, verbatim `mlx-whisper` word timestamps, a **voiced inter-word island detector** (catches Whisper-suppressed `"um"`/`"uh"` hesitations), 20 ms local RMS valley boundary snapping, and an **Ollama Cloud Editorial Judge** (`glm-5.3-flash:cloud` → `deepseek-v4.1-flash:cloud`) that separates genuine disfluencies from intentional emphasis.
+4. **Frame-locked PCM cut & pitch-preserved speedup:** Exact rational frame-to-sample slicing with `15 ms` half-cosine micro-fades (zero clicks, `< 10 ms` A/V drift), balanced binary-tree `select` filtergraph, and `1.20x` speedup (auto-scaling up to `1.25x` if needed to fit `--target-seconds 890`).
+5. **Proofread, multi-language translation & Vision-guided captions:** Re-transcribes the final cut with `mlx-whisper`, proofreads ASR typos & drops trailing hallucinations via Ollama Cloud, optionally translates into one or more locales (`--langs pt-BR,en-CA`), analyzes 3 keyframes with **Ollama Cloud Vision** to pick a zero-overlap safe zone + brand accent hex, and burns active-word-highlighted ASS captions (`-c:a copy`).
+6. **Automated QA gate:** Verifies A/V drift `< 50 ms`, CFR, integrated loudness within `±1.8 LU`, true peak `≤ -0.8 dBFS`, and valid `.srt` cues.
+
+## Install
+
+```bash
+cargo install --path /Users/ds/dev/repos/vidpolish
+```
+
+## Examples
+
+```bash
+# Full automatic pipeline (denoise + loudnorm + filler/silence trim + 1.2x + vision captions)
+vidpolish ~/Desktop/Screen*.mov
+
+# OBS LinkedIn 4:5 talk in pt-BR -> emit BOTH pt-BR and en-CA captioned MP4s under 15 min
+vidpolish talk.mov --preset linkedin-4x5 --target-seconds 890 --langs pt-BR,en-CA
+
+# Inspect/edit cuts before rendering
+vidpolish demo.mov --dry-run --edit-plan /tmp/cuts.json
+vidpolish demo.mov --apply-edit-plan /tmp/cuts.json
+
+# Neural RNNoise denoising for very noisy rooms
+vidpolish noisy.mov --denoise rnnoise
+
+# 100% deterministic offline mode (no Ollama Cloud calls)
+vidpolish demo.mov --no-llm --preset ios-sim --highlight-hex "#34D399"
+```
+
+## Ollama Cloud Routing
+
+- Default: routes through your signed-in local Ollama proxy (`http://127.0.0.1:11434/api/chat`) using `glm-5.3-flash:cloud` with cloud-only fallback to `deepseek-v4.1-flash:cloud`.
+- Headless / CI: set `--ollama-url https://ollama.com` and `OLLAMA_API_KEY=<token>` (automatically strips `:cloud` suffixes).
