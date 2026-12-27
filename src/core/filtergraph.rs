@@ -101,6 +101,26 @@ pub fn ffmpeg_escape_filter_path(p: &Path) -> String {
         .replace('\'', "\\'")
 }
 
+/// Compute an aspect-preserved, downscale-only FFmpeg `scale` filter capping the **short edge**
+/// at `max_short_side` (standard 1080p semantics: `4096x2304 -> 1920x1080`, `2160x3840 -> 1080x1920`,
+/// while keeping `990x1906` portrait and `1080x1350` 4:5 completely untouched).
+/// Returns `None` if `max_short_side == 0` or the video's short edge is already `<= max_short_side`.
+pub fn build_downscale_filter(width: u32, height: u32, max_short_side: u32) -> Option<String> {
+    if max_short_side == 0 {
+        return None;
+    }
+    let short_side = width.min(height);
+    if short_side <= max_short_side {
+        return None;
+    }
+    let even_cap = (max_short_side / 2) * 2;
+    if height <= width {
+        Some(format!("scale=-2:{even_cap}"))
+    } else {
+        Some(format!("scale={even_cap}:-2"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -155,5 +175,20 @@ mod tests {
         assert!(flt.contains("afftdn=nr=13:nf=-52.0:tn=1"));
         assert!(flt.contains("acompressor="));
         assert!(flt.contains("agate="));
+    }
+
+    #[test]
+    fn downscale_filter_caps_short_edge_for_landscape_and_portrait() {
+        assert_eq!(
+            build_downscale_filter(4096, 2304, 1080).as_deref(),
+            Some("scale=-2:1080")
+        );
+        assert_eq!(
+            build_downscale_filter(2160, 3840, 1080).as_deref(),
+            Some("scale=1080:-2")
+        );
+        assert_eq!(build_downscale_filter(990, 1906, 1080), None);
+        assert_eq!(build_downscale_filter(1080, 1350, 1080), None);
+        assert_eq!(build_downscale_filter(4096, 2304, 0), None);
     }
 }

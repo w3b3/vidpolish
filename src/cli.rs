@@ -140,9 +140,11 @@ pub struct Cli {
     #[arg(long)]
     pub bitrate: Option<String>,
 
-    /// Optional maximum output height in pixels (aspect-preserved downscale-only, e.g. 1080 for 4K captures)
-    #[arg(long)]
-    pub max_height: Option<u32>,
+    /// Cap output short edge in pixels (downscale-only, aspect-preserved).
+    /// Default 1080 turns 4K landscape into 1920x1080 and 4K portrait into 1080x1920 while
+    /// keeping 1080p/4:5/iOS-sim captures untouched. Pass 0 to keep native resolution.
+    #[arg(long, default_value_t = 1080)]
+    pub max_res: u32,
 
     // --- Captions & Translation ---
     /// Skip captioning completely (emit trimmed/cleaned video only)

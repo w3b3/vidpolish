@@ -1,7 +1,7 @@
 use crate::cli::{DenoiseMode, EncoderChoice};
 use crate::core::filtergraph::{
     LoudnormStats, build_atempo_chain, build_balanced_select, build_denoise_filter,
-    build_loudnorm_pass2, ffmpeg_escape_filter_path,
+    build_downscale_filter, build_loudnorm_pass2, ffmpeg_escape_filter_path,
 };
 use crate::core::pcm::{AudioProfile, measure_audio_profile, read_wav};
 use anyhow::{Context, Result, bail};
@@ -215,7 +215,8 @@ fn video_encoder_args(encoder: &str, bitrate: Option<&str>, src_bps: Option<u64>
     }
 }
 
-/// Normalize a VFR source video to CFR (video + audio) so frame indices map cleanly to PCM samples.
+/// Normalize a VFR source video to CFR (and downscale if above `max_res`) so frame indices map
+/// cleanly to PCM samples and downstream encodes run at target resolution.
 pub fn normalize_cfr(
     input: &Path,
     output: &Path,
@@ -223,12 +224,16 @@ pub fn normalize_cfr(
     info: &MediaInfo,
     encoder: &str,
     bitrate: Option<&str>,
+    max_res: u32,
 ) -> Result<()> {
     let mut cmd = Command::new("ffmpeg");
     cmd.args(["-y", "-hide_banner", "-loglevel", "warning", "-i"])
         .arg(input)
-        .args(["-fps_mode", "cfr", "-r", &target_fps.to_string()])
-        .args(video_encoder_args(encoder, bitrate, info.bit_rate))
+        .args(["-fps_mode", "cfr", "-r", &target_fps.to_string()]);
+    if let Some(scale) = build_downscale_filter(info.width, info.height, max_res) {
+        cmd.args(["-vf", &scale]);
+    }
+    cmd.args(video_encoder_args(encoder, bitrate, info.bit_rate))
         .args(["-pix_fmt", "yuv420p"])
         .args(color_args(info))
         .args(["-c:a", "copy"])
@@ -498,7 +503,7 @@ pub fn render_trimmed_video(
     speed: f64,
     encoder: &str,
     bitrate: Option<&str>,
-    max_height: Option<u32>,
+    max_res: u32,
 ) -> Result<()> {
     let terms: Vec<String> = keeps
         .iter()
@@ -507,18 +512,20 @@ pub fn render_trimmed_video(
     let select_expr = build_balanced_select(&terms)?;
     let fps_f = info.fps_f64();
     let fps_str = format!("{}/{}", info.fps_num, info.fps_den);
-    let scale_suffix = match max_height {
-        Some(mh) if mh > 0 && info.height > mh => {
-            let even_h = (mh / 2) * 2;
-            format!(",scale=-2:{even_h}")
-        }
-        _ => String::new(),
-    };
+    let scale_suffix = build_downscale_filter(info.width, info.height, max_res)
+        .map(|s| format!(",{s}"))
+        .unwrap_or_default();
     let vfilter = format!(
         "select='{select_expr}',setpts=(N/({fps_f:.6}*{speed:.6}))/TB,fps={fps_str}{scale_suffix}"
     );
     let vfilter_path = work_dir.join("vfilter.txt");
     std::fs::write(&vfilter_path, &vfilter)?;
+
+    let eff_bps = if !scale_suffix.is_empty() {
+        info.bit_rate.map(|b| b.min(6_500_000))
+    } else {
+        info.bit_rate
+    };
 
     let status = Command::new("ffmpeg")
         .args(["-y", "-hide_banner", "-loglevel", "warning", "-stats", "-i"])
@@ -527,7 +534,7 @@ pub fn render_trimmed_video(
         .arg(final_audio_wav)
         .args(["-map", "0:v:0", "-map", "1:a:0", "-filter_script:v"])
         .arg(&vfilter_path)
-        .args(video_encoder_args(encoder, bitrate, info.bit_rate))
+        .args(video_encoder_args(encoder, bitrate, eff_bps))
         .args(["-pix_fmt", "yuv420p"])
         .args(color_args(info))
         .args([

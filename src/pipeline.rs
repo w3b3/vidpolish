@@ -132,6 +132,7 @@ pub fn run_with_transcriber(cli: Cli, transcriber: &dyn Transcriber) -> Result<(
                 &src_info,
                 encoder,
                 cli.bitrate.as_deref(),
+                cli.max_res,
             )?;
         }
         let info = probe_media(&cfr_path)?;
@@ -336,7 +337,7 @@ pub fn run_with_transcriber(cli: Cli, transcriber: &dyn Transcriber) -> Result<(
         edit_plan.speed,
         encoder,
         cli.bitrate.as_deref(),
-        cli.max_height,
+        cli.max_res,
     )?;
     let trimmed_info = probe_media(&trimmed_path)?;
 
