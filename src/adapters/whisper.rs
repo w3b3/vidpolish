@@ -1,3 +1,4 @@
+use crate::adapters::ffmpeg::run_ffmpeg;
 use crate::core::captions::{TranscriptDoc, TranscriptSegment};
 use crate::core::cuts::WordToken;
 use anyhow::{Context, Result, bail};
@@ -7,9 +8,9 @@ use std::process::Command;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TranscribeMode {
-    /// Filler-primed, verbatim pass (`suppress_tokens=[]`, `condition_on_previous_text=False`)
+    /// Primed with hesitations so fillers show up in the transcript
     VerbatimProbe,
-    /// Clean caption pass (`condition_on_previous_text=True`)
+    /// Plain transcript for captions
     CleanCaption,
 }
 
@@ -21,6 +22,18 @@ pub trait Transcriber {
         lang: Option<&str>,
         mode: TranscribeMode,
     ) -> Result<TranscriptDoc>;
+
+    /// `(start, end)` seconds in which someone is speaking.
+    fn speech_ranges(&self, media_path: &Path, work_dir: &Path) -> Result<Vec<(f64, f64)>>;
+
+    /// Text of each clip, where a clip is `(start, end)` ranges of `media_path` joined together.
+    fn transcribe_clips(
+        &self,
+        media_path: &Path,
+        out_json: &Path,
+        lang: &str,
+        clips: &[Vec<(f64, f64)>],
+    ) -> Result<Vec<String>>;
 }
 
 #[derive(Debug, Clone)]
@@ -33,6 +46,25 @@ impl MlxWhisperTranscriber {
         Self {
             model: model.into(),
         }
+    }
+
+    fn run_script(&self, media_path: &Path, lang: &str, out_json: &Path, mode: &str) -> Result<()> {
+        let status = Command::new("uv")
+            .args(["run", "-q", "--no-project"])
+            .args(["--with", "mlx-whisper", "python3", "-c"])
+            .arg(include_str!("transcribe.py"))
+            .arg(media_path)
+            .arg(lang)
+            .arg(&self.model)
+            .arg(out_json)
+            .arg(mode)
+            .status()
+            .context("Failed to launch `uv run --with mlx-whisper`")?;
+
+        if !status.success() {
+            bail!("mlx-whisper exited with {status}");
+        }
+        Ok(())
     }
 }
 
@@ -120,44 +152,53 @@ impl Transcriber for MlxWhisperTranscriber {
             _ => "",
         };
 
-        let py_script = match mode {
-            TranscribeMode::VerbatimProbe => {
-                "import json, sys, mlx_whisper; \
-                 res = mlx_whisper.transcribe(\
-                   sys.argv[1], path_or_hf_repo=sys.argv[3], \
-                   language=sys.argv[2] or None, \
-                   word_timestamps=True, condition_on_previous_text=False, \
-                   suppress_tokens=[], temperature=0.0, \
-                   initial_prompt='Um, uh, uhm, erm, ah, eh, hmm, like, you know, so, yeah... what what, with with...'\
-                 ); \
-                 open(sys.argv[4], 'w', encoding='utf-8').write(json.dumps(res, ensure_ascii=False, indent=2))"
-            }
-            TranscribeMode::CleanCaption => {
-                "import json, sys, mlx_whisper; \
-                 res = mlx_whisper.transcribe(\
-                   sys.argv[1], path_or_hf_repo=sys.argv[3], \
-                   language=sys.argv[2] or None, \
-                   word_timestamps=True, condition_on_previous_text=True\
-                 ); \
-                 open(sys.argv[4], 'w', encoding='utf-8').write(json.dumps(res, ensure_ascii=False, indent=2))"
-            }
+        let mode_arg = match mode {
+            TranscribeMode::VerbatimProbe => "verbatim",
+            TranscribeMode::CleanCaption => "clean",
         };
 
-        let status = Command::new("uv")
-            .args(["run", "--with", "mlx-whisper", "python3", "-c", py_script])
-            .arg(media_path)
-            .arg(lang_arg)
-            .arg(&self.model)
-            .arg(out_json)
-            .status()
-            .context("Failed to launch `uv run --with mlx-whisper`")?;
-
-        if !status.success() {
-            bail!("mlx-whisper exited with {status}");
-        }
-
+        self.run_script(media_path, lang_arg, out_json, mode_arg)?;
         let raw = std::fs::read_to_string(out_json)
             .with_context(|| format!("mlx-whisper did not write {}", out_json.display()))?;
         parse_whisper_json(&raw)
+    }
+
+    fn speech_ranges(&self, media_path: &Path, work_dir: &Path) -> Result<Vec<(f64, f64)>> {
+        let wav = work_dir.join("vad_16k.wav");
+        run_ffmpeg("resample", |c| {
+            c.arg("-i").arg(media_path);
+            c.args(["-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le"])
+                .arg(&wav);
+        })?;
+        let json = work_dir.join("speech_ranges.json");
+        let status = Command::new("uv")
+            .args(["run", "-q", "--no-project", "--with", "pysilero-vad==3.4.1"])
+            .args(["python3", "-c", include_str!("speech_ranges.py")])
+            .args([&wav, &json])
+            .status()
+            .context("Failed to launch uv")?;
+        if !status.success() {
+            bail!("voice detection exited with {status}");
+        }
+        Ok(serde_json::from_str(&std::fs::read_to_string(json)?)?)
+    }
+
+    fn transcribe_clips(
+        &self,
+        media_path: &Path,
+        out_json: &Path,
+        lang: &str,
+        clips: &[Vec<(f64, f64)>],
+    ) -> Result<Vec<String>> {
+        self.run_script(media_path, lang, out_json, &serde_json::to_string(clips)?)?;
+        let texts: Vec<String> = serde_json::from_str(&std::fs::read_to_string(out_json)?)?;
+        if texts.len() != clips.len() {
+            bail!(
+                "expected {} clip transcripts, got {}",
+                clips.len(),
+                texts.len()
+            );
+        }
+        Ok(texts)
     }
 }

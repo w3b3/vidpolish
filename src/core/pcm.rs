@@ -1,3 +1,4 @@
+use crate::core::timeline::Span;
 use anyhow::{Context, Result, bail};
 use num_rational::Ratio;
 use serde::{Deserialize, Serialize};
@@ -58,7 +59,7 @@ impl PcmAudio {
 pub struct AudioProfile {
     /// 10th-percentile 50 ms frame RMS (dBFS) — represents steady room/mic floor.
     pub noise_floor_db: f64,
-    /// 90th-percentile 50 ms frame RMS (dBFS) — represents active speech level.
+    /// Level of active speech (dBFS), see `speech_level`.
     pub speech_level_db: f64,
     /// Estimated speech-to-noise ratio in dB.
     pub snr_db: f64,
@@ -171,50 +172,70 @@ pub fn write_wav(path: &Path, audio: &PcmAudio) -> Result<()> {
     Ok(())
 }
 
-/// If stereo audio has one dead/unplugged channel (classic Focusrite Scarlett Solo / USB
-/// interface recording where XLR mic is on Ch 1 and Ch 2 is empty line-in: `|rms_L - rms_R| > 25 dB`
-/// and quiet channel `< -60 dBFS`), duplicate the active channel to both L and R in-place.
-/// Returns `Some("L->L+R")` or `Some("R->L+R")` when fixed, `None` for normal stereo/mono.
-pub fn fix_dead_stereo_channel(audio: &mut PcmAudio) -> Option<&'static str> {
-    if audio.channels != 2 || audio.samples.len() < 4 {
-        return None;
-    }
-    let n_frames = audio.num_frames();
-    let mut sum_l = 0.0f64;
-    let mut sum_r = 0.0f64;
-    for frame in audio.samples.chunks_exact(2) {
-        let l = frame[0] as f64;
-        let r = frame[1] as f64;
-        sum_l += l * l;
-        sum_r += r * r;
-    }
-    let rms_db = |sum_sq: f64| -> f64 {
-        let rms = (sum_sq / n_frames as f64).sqrt() / 32768.0;
-        if rms <= 1e-6 {
-            -120.0
-        } else {
-            20.0 * rms.log10()
-        }
+/// Speech level from per-window levels sorted ascending: the 90th percentile of the windows within
+/// 25 dB of the loudest ones. Counting quieter windows too would report the noise floor whenever
+/// someone speaks only now and then.
+fn speech_level(sorted_db: &[f64]) -> f64 {
+    let Some(last) = sorted_db.len().checked_sub(1) else {
+        return -120.0;
     };
-    let db_l = rms_db(sum_l);
-    let db_r = rms_db(sum_r);
-
-    if db_l - db_r > 25.0 && db_r < -60.0 {
-        for frame in audio.samples.chunks_exact_mut(2) {
-            frame[1] = frame[0];
-        }
-        Some("L->L+R")
-    } else if db_r - db_l > 25.0 && db_l < -60.0 {
-        for frame in audio.samples.chunks_exact_mut(2) {
-            frame[0] = frame[1];
-        }
-        Some("R->L+R")
-    } else {
-        None
-    }
+    let loud = sorted_db[(last as f64 * 0.995).round() as usize];
+    let active = &sorted_db[sorted_db.partition_point(|l| *l < loud - 25.0)..];
+    active[(active.len() * 9 / 10).min(active.len() - 1)]
 }
 
-/// Measure noise floor (10th percentile) and speech level (90th percentile) in 50 ms frames.
+/// Reduce a recording to one clean voice channel with speech near -20 dBFS, the level speech
+/// denoisers are trained on. Returns `None` when nothing in it is loud enough to be speech.
+///
+/// A mic on one input of a stereo interface leaves the other channel dead or noisy, so clearly
+/// quieter channels are dropped rather than averaged in. Input is float because macOS captures
+/// can peak above 0 dBFS.
+pub fn to_voice_track(interleaved: &[f32], channels: usize, sample_rate: u32) -> Option<PcmAudio> {
+    let ch = channels.max(1);
+    let window = (sample_rate as usize / 20).max(1);
+    let level = |samples: &mut dyn Iterator<Item = f32>| -> f64 {
+        let v: Vec<f32> = samples.collect();
+        let mut db: Vec<f64> = v
+            .chunks(window)
+            .map(|w| {
+                let power = w.iter().map(|x| (*x as f64).powi(2)).sum::<f64>() / w.len() as f64;
+                20.0 * power.sqrt().max(1e-6).log10()
+            })
+            .collect();
+        db.sort_by(f64::total_cmp);
+        speech_level(&db)
+    };
+    let levels: Vec<f64> = (0..ch)
+        .map(|c| level(&mut interleaved.iter().skip(c).step_by(ch).copied()))
+        .collect();
+    let best = levels.iter().copied().fold(-120.0, f64::max);
+    let used: Vec<usize> = (0..ch).filter(|&c| levels[c] > best - 6.0).collect();
+    let mut mono: Vec<f32> = interleaved
+        .chunks_exact(ch)
+        .map(|f| used.iter().map(|&c| f[c]).sum::<f32>() / used.len() as f32)
+        .collect();
+    let mut speech = level(&mut mono.iter().copied());
+    if speech < best - 6.0 {
+        // Channels cancel each other (inverted polarity): keep the loudest alone.
+        let c = (0..ch).max_by(|a, b| levels[*a].total_cmp(&levels[*b]))?;
+        mono = interleaved.iter().skip(c).step_by(ch).copied().collect();
+        speech = levels[c];
+    }
+    if speech < -65.0 {
+        return None;
+    }
+    let gain = 10f64.powf((-20.0 - speech) / 20.0) as f32;
+    Some(PcmAudio {
+        sample_rate,
+        channels: 1,
+        samples: mono
+            .iter()
+            .map(|x| ((x * gain).clamp(-1.0, 1.0) * 32767.0).round() as i16)
+            .collect(),
+    })
+}
+
+/// Measure noise floor (10th percentile) and speech level in 50 ms frames.
 pub fn measure_audio_profile(audio: &PcmAudio) -> AudioProfile {
     let dur = audio.duration_sec();
     if dur <= 0.0 {
@@ -236,7 +257,7 @@ pub fn measure_audio_profile(audio: &PcmAudio) -> AudioProfile {
     }
     levels.sort_by(|a, b| a.total_cmp(b));
     let p10 = levels[(levels.len() * 10 / 100).min(levels.len() - 1)];
-    let p90 = levels[(levels.len() * 90 / 100).min(levels.len() - 1)];
+    let p90 = speech_level(&levels);
     AudioProfile {
         noise_floor_db: p10,
         speech_level_db: p90,
@@ -394,10 +415,11 @@ pub fn frame_to_sample_index(frame: u64, sample_rate: u32, fps: Ratio<i64>) -> u
     exact.round().to_integer().max(0) as usize
 }
 
-/// Slice PCM audio according to frame-locked `keeps` with half-cosine micro-fades at cut seams.
+/// Slice PCM audio according to frame-locked `spans` with half-cosine micro-fades at cut seams.
+/// Fast-forwarded spans become silence of the matching length.
 pub fn cut_audio_with_fades(
     audio: &PcmAudio,
-    keeps: &[(u64, u64)],
+    spans: &[Span],
     fps: Ratio<i64>,
     fade_ms: f64,
 ) -> PcmAudio {
@@ -415,7 +437,18 @@ pub fn cut_audio_with_fades(
 
     let mut out_samples: Vec<i16> = Vec::with_capacity(audio.samples.len());
 
-    for (idx, &(fs, fe)) in keeps.iter().enumerate() {
+    let mut played = 0.0f64;
+    let samples_per_frame = sr as f64 * *fps.denom() as f64 / *fps.numer() as f64;
+
+    for (idx, span) in spans.iter().enumerate() {
+        played += span.played_frames();
+        if span.rate > 1 {
+            // Round the running total, not each span, so A/V drift cannot accumulate.
+            let target = (played * samples_per_frame).round() as usize * ch;
+            out_samples.resize(target.max(out_samples.len()), 0);
+            continue;
+        }
+        let (fs, fe) = (span.start, span.end);
         let s0 = frame_to_sample_index(fs, sr, fps);
         let s1 = frame_to_sample_index(fe, sr, fps);
         if s1 <= s0 {
@@ -448,7 +481,7 @@ pub fn cut_audio_with_fades(
                 }
             }
         }
-        if idx + 1 < keeps.len() && n_fade > 0 {
+        if idx + 1 < spans.len() && n_fade > 0 {
             let start_i = n_frames - n_fade;
             for (i, &pre) in fade_out.iter().enumerate().take(n_fade) {
                 let g = if n_fade == fade_samples {
@@ -565,7 +598,11 @@ mod tests {
             channels: 2,
             samples,
         };
-        let keeps = vec![(0, 15), (30, 45)]; // 0.5s + 0.5s at 30fps
+        let keeps = [(0, 15), (30, 45)].map(|(start, end)| Span {
+            start,
+            end,
+            rate: 1,
+        }); // 0.5s + 0.5s at 30fps
         let cut = cut_audio_with_fades(&audio, &keeps, Ratio::new(30, 1), 15.0);
         assert_eq!(cut.num_frames(), 48_000);
         // Right at the seam (frame 24000), last sample of seg 0 and first sample of seg 1 must be near 0
@@ -597,48 +634,51 @@ mod tests {
     }
 
     #[test]
-    fn fix_dead_stereo_channel_centers_single_channel_mic_and_preserves_stereo() {
-        // Left-only mic (Ch1 active, Ch2 dead silence)
-        let mut left_only = PcmAudio {
-            sample_rate: 48_000,
-            channels: 2,
-            samples: (0..4800).flat_map(|_| [4000i16, 0i16]).collect(),
+    fn voice_track_drops_dead_channel_survives_inverted_polarity_and_rejects_silence() {
+        let tone =
+            |amp: f32| -> Vec<f32> { (0..48_000).map(|i| (i as f32 * 0.04).sin() * amp).collect() };
+        let pair = |l: &[f32], r: &[f32]| -> Vec<f32> {
+            l.iter().zip(r).flat_map(|(a, b)| [*a, *b]).collect()
         };
-        assert_eq!(fix_dead_stereo_channel(&mut left_only), Some("L->L+R"));
-        assert!(
-            left_only
-                .samples
-                .chunks_exact(2)
-                .all(|f| f[0] == 4000 && f[1] == 4000)
-        );
+        let quiet = tone(0.01);
+        let inverted: Vec<f32> = quiet.iter().map(|x| -x).collect();
+        for (l, r) in [
+            (&quiet, &tone(0.0)),
+            (&tone(0.0), &quiet),
+            (&quiet, &quiet),
+            (&quiet, &inverted),
+        ] {
+            let v = to_voice_track(&pair(l, r), 2, 48_000).expect("has voice");
+            assert_eq!((v.channels, v.num_frames()), (1, 48_000));
+            let db = v.window_rms_db(0.0, 1.0);
+            assert!((db + 20.0).abs() < 0.5, "level {db}");
+        }
+        assert!(to_voice_track(&pair(&tone(0.0), &tone(0.0)), 2, 48_000).is_none());
+        assert!(to_voice_track(&tone(0.0003), 1, 48_000).is_none());
+        // Someone who speaks 5% of the time over room noise is still levelled as speech.
+        let sparse: Vec<f32> = [tone(0.002).repeat(10), tone(0.1)[..24_000].to_vec()].concat();
+        let v = to_voice_track(&sparse, 1, 48_000).unwrap();
+        let db = v.window_rms_db(10.05, 10.45);
+        assert!((db + 20.0).abs() < 0.5, "sparse speech at {db}");
+        // Float captures above full scale are turned down, not clipped.
+        let hot = to_voice_track(&tone(1.6), 1, 48_000).unwrap();
+        assert!(hot.samples.iter().all(|s| s.abs() < 6000));
+    }
 
-        // Right-only mic
-        let mut right_only = PcmAudio {
-            sample_rate: 48_000,
-            channels: 2,
-            samples: (0..4800).flat_map(|_| [0i16, -3500i16]).collect(),
-        };
-        assert_eq!(fix_dead_stereo_channel(&mut right_only), Some("R->L+R"));
-        assert!(
-            right_only
-                .samples
-                .chunks_exact(2)
-                .all(|f| f[0] == -3500 && f[1] == -3500)
+    #[test]
+    fn fast_forward_becomes_silence_of_matching_length() {
+        let audio = make_tone_audio(48_000, &[(4.0, 0.5)]);
+        let span = |start, end, rate| Span { start, end, rate };
+        let cut = cut_audio_with_fades(
+            &audio,
+            &[span(0, 30, 1), span(30, 90, 7), span(90, 120, 1)],
+            Ratio::new(30, 1),
+            15.0,
         );
-
-        // Balanced stereo (should NOT be touched)
-        let mut balanced = PcmAudio {
-            sample_rate: 48_000,
-            channels: 2,
-            samples: (0..4800).flat_map(|_| [4000i16, 2500i16]).collect(),
-        };
-        assert_eq!(fix_dead_stereo_channel(&mut balanced), None);
-        assert!(
-            balanced
-                .samples
-                .chunks_exact(2)
-                .all(|f| f[0] == 4000 && f[1] == 2500)
-        );
+        let expected = (30.0 + 60.0 / 7.0 + 30.0) / 30.0;
+        assert!((cut.duration_sec() - expected).abs() < 1e-4);
+        assert!(cut.window_rms_db(1.02, 1.25) < -90.0);
+        assert!(cut.window_rms_db(1.35, 2.2) > -15.0);
     }
 
     #[test]

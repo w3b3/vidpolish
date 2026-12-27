@@ -1,24 +1,32 @@
 # `vidpolish`
 
-Single-command Rust video optimization pipeline for macOS / Apple Silicon recordings (screen captures & OBS talking-head videos).
+Turn one screen recording into two finished videos: a 16:9 one for YouTube and a vertical one for LinkedIn. Built for macOS / Apple Silicon recordings (QuickTime, screen capture, OBS) of code, web pages, slides and app demos.
 
-## What One Command Does
+```bash
+vidpolish demo.mov
+```
 
-1. **VFR → CFR normalization & 1080p cap:** Detects variable frame rate recordings (`r_frame_rate != avg_frame_rate`) and converts cleanly to CFR (`30 fps`, `h264_videotoolbox`, preserving `bt709` color metadata). Caps the short edge at `1080 px` by default (`--max-res 1080`: `4096×2304 → 1920×1080`, `2160×3840 → 1080×1920`, while leaving `990×1906` iOS Simulator and `1080×1350` LinkedIn 4:5 captures untouched; pass `--max-res 0` to keep 4K).
-2. **Neural RNNoise + zero-pumping linear loudness:** Profiles the true 10th/90th-percentile mic levels in Rust, lifts quiet mics into RNNoise's optimal operating range, runs neural `arnndn` (`sh.rnnn`, suppressing room hiss, sighs, and keyboard clacks; falls back to adaptive `afftdn` if offline) + light leveling + strictly fixed linear gain & lookahead true-peak limiter (`-15 LUFS`, `-1.5 dBTP`, zero dynamic AGC noise pumping during pauses).
-3. **Hybrid silence + filler/stutter cutting:** Combines pure-Rust PCM silence detection, verbatim `mlx-whisper` word timestamps, a **voiced inter-word island detector** (catches Whisper-suppressed `"um"`/`"uh"` hesitations), 20 ms local RMS valley boundary snapping, and an **Ollama Cloud Editorial Judge** (`glm-5.3-flash:cloud` → `deepseek-v4.1-flash:cloud`) that separates genuine disfluencies from intentional emphasis.
-4. **Frame-locked PCM cut & pitch-preserved speedup:** Exact rational frame-to-sample slicing with `15 ms` half-cosine micro-fades (zero clicks, `< 10 ms` A/V drift), balanced binary-tree `select` filtergraph, and `1.20x` speedup (auto-scaling up to `1.25x` if needed to fit `--target-seconds 890`).
-5. **Proofread, multi-language translation & Vision-guided captions:** Re-transcribes the final cut with `mlx-whisper`, proofreads ASR typos & drops trailing hallucinations via Ollama Cloud, optionally translates into one or more locales (`--langs pt-BR,en-CA`), analyzes 3 keyframes with **Ollama Cloud Vision** to pick a zero-overlap safe zone + brand accent hex, and burns active-word-highlighted ASS captions (`-c:a copy`).
-6. **Automated QA gate:** Verifies A/V drift `< 50 ms`, CFR, integrated loudness within `±1.8 LU`, true peak `≤ -0.8 dBFS`, and valid `.srt` cues.
+| File | What it is |
+| --- | --- |
+| `demo_youtube.mp4` | 1920x1080, clean picture |
+| `demo_linkedin.mp4` | 1080x1350 (1080x1920 if the recording is phone-shaped), follows the action, captions drawn in |
+| `demo_<lang>.srt` | Subtitles to upload with the YouTube video |
 
-## Prerequisites
+## What it does
 
-- **Rust** (`>= 1.85`)
-- **FFmpeg** (with `libass` and `h264_videotoolbox` on macOS or `libx264` elsewhere)
-- **[uv](https://docs.astral.sh/uv/)** (runs `mlx-whisper` on Apple Silicon automatically)
-- **Ollama Cloud** (optional — local signed-in `ollama` daemon with `glm-5.3-flash:cloud` / `deepseek-v4.1-flash:cloud`, or `OLLAMA_API_KEY` against `https://ollama.com`; pass `--no-llm` for 100% offline deterministic mode)
+1. **Finds the voice.** Drops dead or noisy channels, levels the mic, and uses Silero VAD to tell whether anyone speaks. Recordings with no audio or no speech are fine: still-screen time is trimmed instead, and the output has no audio track.
+2. **Cleans it.** DeepFilterNet3 (falls back to RNNoise, then FFT denoise), gentle compression, and fixed-gain loudness at -14 LUFS / -1.5 dBTP.
+3. **Tightens it.** Cuts silences, filler sounds, stutters and restarted phrases, and plays at 1.2x.
+   - If nobody talks but the screen keeps changing (a build, a page load), that stretch is fast-forwarded to about 1.5 s instead of cut. Recordings that include a camera are only cut.
+   - Fillers depend on the language: `um` is a filler in English and an article in Portuguese. Ambiguous words (`tipo`, `like`) are cut only if the language model agrees.
+   - A sound the transcript does not explain is transcribed with and without the cut, and stays if a word would be lost.
+4. **Frames it.** The vertical camera opens on the whole screen, moves in on typing and clicking, lines up with the text column, and pulls back when the page changes. Webcams and tickers are ignored. Captions have their own band and never cover the screen, unless the recording is already vertical.
+5. **Renders it once.** One decode and one x264 encode per output. HDR recordings are converted to SDR using the white level measured in the recording.
+6. **Checks it.** Size, frame rate, duration, audio/video length, loudness and true peak. Any failure exits non-zero.
 
 ## Install
+
+Needs Rust 1.85+, FFmpeg with `libass` and `libx264`, and [uv](https://docs.astral.sh/uv/) (runs `mlx-whisper` and `pysilero-vad`). [Ollama](https://ollama.com) is optional, for reviewing cuts, proofreading and translating.
 
 ```bash
 git clone https://github.com/w3b3/vidpolish.git
@@ -29,24 +37,29 @@ cargo install --path .
 ## Examples
 
 ```bash
-# Full automatic pipeline (denoise + loudnorm + filler/silence trim + 1.2x + vision captions)
-vidpolish ~/Desktop/Screen*.mov
+# Quick look at the first 20 seconds
+vidpolish demo.mov --preview 20
 
-# OBS LinkedIn 4:5 talk in pt-BR -> emit BOTH pt-BR and en-CA captioned MP4s under 15 min
-vidpolish talk.mov --preset linkedin-4x5 --target-seconds 890 --langs pt-BR,en-CA
+# Only the vertical one, in 9:16
+vidpolish demo.mov --formats vertical
 
-# Inspect/edit cuts before rendering
-vidpolish demo.mov --dry-run --edit-plan /tmp/cuts.json
-vidpolish demo.mov --apply-edit-plan /tmp/cuts.json
+# Portuguese talk with Portuguese and English captions
+vidpolish talk.mov --langs pt-BR,en-CA
 
-# Neural RNNoise denoising for very noisy rooms
-vidpolish noisy.mov --denoise rnnoise
+# Review the cuts, edit `approved` in the JSON, then render
+vidpolish demo.mov --dry-run --edit-plan cuts.json
+vidpolish demo.mov --apply-edit-plan cuts.json
 
-# 100% deterministic offline mode (no Ollama Cloud calls)
-vidpolish demo.mov --no-llm --preset ios-sim --highlight-hex "#34D399"
+# Show the whole screen all the time in the vertical video
+vidpolish demo.mov --no-follow
 ```
 
-## Ollama Cloud Routing
+`vidpolish --help` lists everything else.
 
-- Default: routes through your signed-in local Ollama proxy (`http://127.0.0.1:11434/api/chat`) using `glm-5.3-flash:cloud` with cloud-only fallback to `deepseek-v4.1-flash:cloud`.
-- Headless / CI: set `--ollama-url https://ollama.com` and `OLLAMA_API_KEY=<token>` (automatically strips `:cloud` suffixes).
+## Privacy
+
+Audio and video never leave the machine. By default the **transcript** is sent to the configured Ollama model, which is a cloud model. For client material that must stay local, pass `--no-llm` or point `--ollama-model` and `--ollama-fallback` at local models.
+
+## Coming from 0.1
+
+`_cc.mp4` and `_trimmed.mp4` are replaced by `_youtube.mp4` and `_linkedin.mp4`. Gone: `--preset`, `--margin-h`, `--max-words`, `--max-chars`, `--max-res`, `--encoder`, `--bitrate`, `--output`, `--keep-trimmed`, `--srt-only`, `--preview-only`, `--preview-dir`, `--no-vision`, `--no-proofread`, `--vision-model`, `--min-gap-frames`, `--fade-ms`. Screenshots are no longer sent to a vision model. Saved edit plans must be regenerated.
