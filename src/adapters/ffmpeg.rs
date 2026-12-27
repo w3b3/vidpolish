@@ -1,7 +1,7 @@
 use crate::cli::{DenoiseMode, EncoderChoice};
 use crate::core::filtergraph::{
-    LoudnormStats, build_atempo_chain, build_balanced_select, build_denoise_filter,
-    build_downscale_filter, build_loudnorm_pass2, ffmpeg_escape_filter_path,
+    build_atempo_chain, build_balanced_select, build_denoise_filter, build_downscale_filter,
+    build_linear_loudness_filter, ffmpeg_escape_filter_path,
 };
 use crate::core::pcm::{AudioProfile, measure_audio_profile, read_wav};
 use anyhow::{Context, Result, bail};
@@ -308,7 +308,79 @@ pub fn ensure_rnnoise_model() -> Option<PathBuf> {
     Some(model_path)
 }
 
-/// Run adaptive audio denoise + EQ + gentle leveling + 2-pass linear EBU R128 loudnorm.
+/// Normalize a WAV to `target_lufs` / `true_peak` using strictly fixed linear gain + lookahead
+/// true-peak limiter (`alimiter`, `level=false`), with one optional trim pass if transient limiting
+/// shaved > 0.4 LU. Never uses FFmpeg `loudnorm`'s dynamic AGC mode, so quiet pauses never pump up.
+#[allow(clippy::too_many_arguments)]
+fn normalize_wav_linear(
+    src_wav: &Path,
+    work_dir: &Path,
+    out_wav: &Path,
+    target_lufs: f64,
+    true_peak: f64,
+    sample_rate: u32,
+    channels: u16,
+    tag: &str,
+) -> Result<()> {
+    let m1 = measure_ebur128(src_wav)?;
+    let flt1 = build_linear_loudness_filter(m1.integrated_lufs, target_lufs, true_peak);
+    let pass1_wav = work_dir.join(format!("norm_{tag}_p1.wav"));
+
+    let status1 = Command::new("ffmpeg")
+        .args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
+        .arg(src_wav)
+        .args([
+            "-af",
+            &flt1,
+            "-acodec",
+            "pcm_s16le",
+            "-ar",
+            &sample_rate.to_string(),
+            "-ac",
+            &channels.to_string(),
+        ])
+        .arg(&pass1_wav)
+        .status()
+        .context("ffmpeg linear loudness pass 1 failed")?;
+    if !status1.success() {
+        bail!("ffmpeg linear loudness pass 1 exited with {status1}");
+    }
+
+    let m2 = measure_ebur128(&pass1_wav)?;
+    if (m2.integrated_lufs - target_lufs).abs() <= 0.4 && m2.true_peak_dbfs <= true_peak + 0.15 {
+        std::fs::rename(&pass1_wav, out_wav).or_else(|_| {
+            std::fs::copy(&pass1_wav, out_wav)?;
+            Ok::<(), std::io::Error>(())
+        })?;
+        return Ok(());
+    }
+
+    // Converge once more if the lookahead limiter trimmed peaks enough to pull LUFS slightly low.
+    let flt2 = build_linear_loudness_filter(m2.integrated_lufs, target_lufs, true_peak);
+    let status2 = Command::new("ffmpeg")
+        .args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
+        .arg(&pass1_wav)
+        .args([
+            "-af",
+            &flt2,
+            "-acodec",
+            "pcm_s16le",
+            "-ar",
+            &sample_rate.to_string(),
+            "-ac",
+            &channels.to_string(),
+        ])
+        .arg(out_wav)
+        .status()
+        .context("ffmpeg linear loudness pass 2 failed")?;
+    if !status2.success() {
+        bail!("ffmpeg linear loudness pass 2 exited with {status2}");
+    }
+    Ok(())
+}
+
+/// Run neural RNNoise (default for Auto/Rnnoise, falling back to adaptive afftdn if offline) + EQ
+/// + light leveling + strictly linear (zero-pumping) EBU R128 loudness normalization.
 #[allow(clippy::too_many_arguments)]
 pub fn clean_audio_two_pass(
     raw_wav: &Path,
@@ -328,7 +400,7 @@ pub fn clean_audio_two_pass(
         return Ok((before_profile, before_profile));
     }
 
-    let rnnoise_model = if mode == DenoiseMode::Rnnoise {
+    let rnnoise_model = if matches!(mode, DenoiseMode::Auto | DenoiseMode::Rnnoise) {
         let m = ensure_rnnoise_model();
         if m.is_none() {
             eprintln!("    WARN: could not fetch sh.rnnn; falling back to adaptive afftdn");
@@ -361,55 +433,24 @@ pub fn clean_audio_two_pass(
         bail!("ffmpeg denoise filter exited with {status}");
     }
 
-    // Pass 1: measure EBU R128 loudness stats
-    let pass1_filter =
-        format!("loudnorm=I={target_lufs:.1}:TP={true_peak:.1}:LRA=9:print_format=json");
-    let out1 = Command::new("ffmpeg")
-        .args(["-hide_banner", "-i"])
-        .arg(&denoised_wav)
-        .args(["-af", &pass1_filter, "-f", "null", "-"])
-        .output()
-        .context("ffmpeg loudnorm pass 1 failed")?;
-    let stderr1 = String::from_utf8_lossy(&out1.stderr);
-    let json_block = extract_last_json_block(&stderr1)
-        .context("Failed to parse loudnorm pass-1 JSON from ffmpeg stderr")?;
-    let stats: LoudnormStats = serde_json::from_str(&json_block)?;
-
-    // Pass 2: linear loudness normalization
-    let pass2_filter = build_loudnorm_pass2(target_lufs, true_peak, &stats);
-    let status2 = Command::new("ffmpeg")
-        .args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
-        .arg(&denoised_wav)
-        .args([
-            "-af",
-            &pass2_filter,
-            "-acodec",
-            "pcm_s16le",
-            "-ar",
-            &sample_rate.to_string(),
-            "-ac",
-            &channels.to_string(),
-        ])
-        .arg(out_clean_wav)
-        .status()
-        .context("ffmpeg loudnorm pass 2 failed")?;
-    if !status2.success() {
-        bail!("ffmpeg loudnorm pass 2 exited with {status2}");
-    }
+    normalize_wav_linear(
+        &denoised_wav,
+        work_dir,
+        out_clean_wav,
+        target_lufs,
+        true_peak,
+        sample_rate,
+        channels,
+        "pre",
+    )?;
 
     let after_pcm = read_wav(out_clean_wav)?;
     let after_profile = measure_audio_profile(&after_pcm);
     Ok((before_profile, after_profile))
 }
 
-fn extract_last_json_block(stderr: &str) -> Option<String> {
-    let end = stderr.rfind('}')?;
-    let start = stderr[..end].rfind('{')?;
-    Some(stderr[start..=end].to_string())
-}
-
-/// Apply `atempo` speedup to a cut PCM WAV and run 2-pass linear EBU R128 `loudnorm` on the
-/// final sped-up timeline so integrated loudness and true peak stay exact after cutting & speedup.
+/// Apply `atempo` speedup to a cut PCM WAV and finalize with strictly linear loudness normalization
+/// + lookahead true-peak limiting so integrated loudness and peak stay exact without noise pumping.
 #[allow(clippy::too_many_arguments)]
 pub fn finalize_cut_audio(
     cut_wav: &Path,
@@ -453,42 +494,16 @@ pub fn finalize_cut_audio(
         return Ok(());
     }
 
-    // Pass 1: measure EBU R128 on the exact final cut + sped-up audio
-    let pass1_filter =
-        format!("loudnorm=I={target_lufs:.1}:TP={true_peak:.1}:LRA=9:print_format=json");
-    let out1 = Command::new("ffmpeg")
-        .args(["-hide_banner", "-i"])
-        .arg(&sped_wav)
-        .args(["-af", &pass1_filter, "-f", "null", "-"])
-        .output()
-        .context("ffmpeg final loudnorm pass 1 failed")?;
-    let stderr1 = String::from_utf8_lossy(&out1.stderr);
-    let json_block = extract_last_json_block(&stderr1)
-        .context("Failed to parse final loudnorm pass-1 JSON from ffmpeg stderr")?;
-    let stats: LoudnormStats = serde_json::from_str(&json_block)?;
-
-    // Pass 2: linear loudness normalization
-    let pass2_filter = build_loudnorm_pass2(target_lufs, true_peak, &stats);
-    let status2 = Command::new("ffmpeg")
-        .args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
-        .arg(&sped_wav)
-        .args([
-            "-af",
-            &pass2_filter,
-            "-acodec",
-            "pcm_s16le",
-            "-ar",
-            &sample_rate.to_string(),
-            "-ac",
-            &channels.to_string(),
-        ])
-        .arg(out_final_wav)
-        .status()
-        .context("ffmpeg final loudnorm pass 2 failed")?;
-    if !status2.success() {
-        bail!("ffmpeg final loudnorm pass 2 exited with {status2}");
-    }
-    Ok(())
+    normalize_wav_linear(
+        &sped_wav,
+        work_dir,
+        out_final_wav,
+        target_lufs,
+        true_peak,
+        sample_rate,
+        channels,
+        "post",
+    )
 }
 
 /// Render frame-locked cut + sped-up video using balanced binary-tree `select` + finalized PCM WAV.

@@ -1,7 +1,6 @@
 use crate::cli::DenoiseMode;
 use crate::core::pcm::AudioProfile;
 use anyhow::{Result, bail};
-use serde::Deserialize;
 use std::path::Path;
 
 /// Build a balanced binary tree `select` expression so ffmpeg's `av_expr_parse`
@@ -38,60 +37,71 @@ pub fn build_atempo_chain(speed: f64) -> Result<String> {
     Ok(filters.join(","))
 }
 
-/// Build adaptive pre-loudnorm audio cleanup chain tuned to the measured noise floor.
+/// Build adaptive pre-normalization audio cleanup chain tuned to the measured mic profile.
+///
+/// For `Auto` / `Rnnoise` (when `rnnoise_model` is available): applies fixed pre-gain for quiet
+/// mics so RNNoise operates in its sweet spot (`~-20 dBFS` speech), runs `arnndn` at 48 kHz
+/// (suppressing hiss, breathing, and keyboard clicks without pumping), and gently levels voice.
+/// Falls back to adaptive `afftdn` + soft gate if RNNoise weights are unavailable or `Afftdn` is chosen.
 pub fn build_denoise_filter(
     mode: DenoiseMode,
     profile: AudioProfile,
     rnnoise_model: Option<&Path>,
 ) -> String {
+    if mode == DenoiseMode::Off {
+        return "anull".to_string();
+    }
+
+    let use_rnnoise =
+        matches!(mode, DenoiseMode::Auto | DenoiseMode::Rnnoise) && rnnoise_model.is_some();
+    if use_rnnoise && let Some(m) = rnnoise_model {
+        let esc = ffmpeg_escape_filter_path(m);
+        // Lift very quiet mics into RNNoise's trained speech range (~-20 dBFS) using fixed gain
+        let pre_gain = (-20.0 - profile.speech_level_db).clamp(0.0, 18.0);
+        let post_speech = profile.speech_level_db + pre_gain;
+        let comp_thresh = (post_speech - 6.0).clamp(-30.0, -14.0);
+        let pre_gain_part = if pre_gain >= 1.0 {
+            format!("volume={pre_gain:.1}dB,")
+        } else {
+            String::new()
+        };
+        return format!(
+            "highpass=f=85:poles=2,lowpass=f=11500:poles=2,aresample=48000,\
+             {pre_gain_part}arnndn=m='{esc}',\
+             acompressor=threshold={comp_thresh:.1}dB:ratio=2.2:attack=12:release=160:makeup=2dB"
+        );
+    }
+
+    // Adaptive FFT denoise fallback (offline or explicit --denoise afftdn)
     let comp_thresh = (profile.speech_level_db - 8.0).clamp(-36.0, -14.0);
-    // Gate sits slightly above measured room floor, reducing pauses by at most -12 dB (range=0.25)
-    // so breath transitions stay natural without harsh pumping.
     let gate_db = (profile.noise_floor_db + 4.0).clamp(-56.0, -32.0);
     let gate_linear = 10.0_f64.powf(gate_db / 20.0);
-
-    let denoise_stage = match mode {
-        DenoiseMode::Rnnoise => {
-            if let Some(m) = rnnoise_model {
-                let esc = ffmpeg_escape_filter_path(m);
-                format!("arnndn=m='{esc}'")
-            } else {
-                let nf = profile.noise_floor_db.clamp(-70.0, -25.0);
-                format!("afftdn=nr=14:nf={nf:.1}:tn=1")
-            }
-        }
-        DenoiseMode::Auto | DenoiseMode::Afftdn => {
-            // Moderate NR (12-18 dB) avoids metallic/watery speech artifacts while lifting SNR cleanly.
-            let nf = (profile.noise_floor_db + 3.0).clamp(-70.0, -25.0);
-            let nr = if profile.snr_db < 18.0 { 16 } else { 13 };
-            format!("afftdn=nr={nr}:nf={nf:.1}:tn=1")
-        }
-        DenoiseMode::Off => return "anull".to_string(),
-    };
-
+    let nf = (profile.noise_floor_db + 3.0).clamp(-70.0, -25.0);
+    let nr = if profile.snr_db < 18.0 { 16 } else { 13 };
     format!(
-        "highpass=f=85:poles=2,lowpass=f=11500:poles=2,{denoise_stage},\
+        "highpass=f=85:poles=2,lowpass=f=11500:poles=2,afftdn=nr={nr}:nf={nf:.1}:tn=1,\
          acompressor=threshold={comp_thresh:.1}dB:ratio=2.2:attack=12:release=160:makeup=2dB,\
          agate=threshold={gate_linear:.5}:range=0.25:attack=10:release=220:knee=4"
     )
 }
 
-#[derive(Debug, Clone, Deserialize)]
-pub struct LoudnormStats {
-    pub input_i: String,
-    pub input_tp: String,
-    pub input_lra: String,
-    pub input_thresh: String,
-    pub target_offset: String,
-}
-
-/// Build pass-2 linear EBU R128 `loudnorm` filter string from pass-1 JSON measurements.
-pub fn build_loudnorm_pass2(target_lufs: f64, true_peak: f64, stats: &LoudnormStats) -> String {
-    format!(
-        "loudnorm=I={target_lufs:.1}:TP={true_peak:.1}:LRA=9:\
-         measured_I={}:measured_TP={}:measured_LRA={}:measured_thresh={}:offset={}:linear=true",
-        stats.input_i, stats.input_tp, stats.input_lra, stats.input_thresh, stats.target_offset
-    )
+/// Build a strictly linear (constant-gain) loudness + lookahead true-peak limiter chain.
+///
+/// Unlike FFmpeg's `loudnorm` (which silently falls back to aggressive dynamic AGC when
+/// linear gain would clip transients, pumping quiet pauses by +35 dB), this applies a
+/// constant `volume` gain across the entire timeline and catches only brief peaks with
+/// `alimiter` (`level=false` disables auto-leveling).
+pub fn build_linear_loudness_filter(
+    measured_lufs: f64,
+    target_lufs: f64,
+    true_peak_db: f64,
+) -> String {
+    let gain_db = (target_lufs - measured_lufs).clamp(-24.0, 32.0);
+    // Keep a tiny 0.1 dB safety margin below target true peak so AAC encode never overshoots.
+    let tp_lin = 10.0_f64
+        .powf((true_peak_db - 0.1) / 20.0)
+        .clamp(0.0625, 0.99);
+    format!("volume={gain_db:.2}dB,alimiter=limit={tp_lin:.5}:attack=5:release=50:level=false")
 }
 
 pub fn ffmpeg_escape_filter_path(p: &Path) -> String {
@@ -164,17 +174,31 @@ mod tests {
     }
 
     #[test]
-    fn denoise_filter_adapts_to_profile() {
-        let prof = AudioProfile {
-            noise_floor_db: -55.0,
-            speech_level_db: -30.0,
-            snr_db: 25.0,
+    fn denoise_filter_prefers_rnnoise_with_quiet_mic_pregain_and_falls_back_to_afftdn() {
+        let quiet_prof = AudioProfile {
+            noise_floor_db: -63.0,
+            speech_level_db: -34.0,
+            snr_db: 29.0,
         };
-        let flt = build_denoise_filter(DenoiseMode::Auto, prof, None);
-        assert!(flt.contains("highpass=f=85"));
-        assert!(flt.contains("afftdn=nr=13:nf=-52.0:tn=1"));
-        assert!(flt.contains("acompressor="));
-        assert!(flt.contains("agate="));
+        let flt_nn = build_denoise_filter(
+            DenoiseMode::Auto,
+            quiet_prof,
+            Some(Path::new("/tmp/sh.rnnn")),
+        );
+        assert!(flt_nn.contains("volume=14.0dB,arnndn=m='/tmp/sh.rnnn'"));
+        assert!(!flt_nn.contains("agate="));
+
+        let flt_fft = build_denoise_filter(DenoiseMode::Auto, quiet_prof, None);
+        assert!(flt_fft.contains("afftdn=nr=13:nf=-60.0:tn=1"));
+        assert!(flt_fft.contains("agate="));
+    }
+
+    #[test]
+    fn linear_loudness_filter_uses_fixed_volume_and_lookahead_limiter() {
+        let flt = build_linear_loudness_filter(-40.99, -15.0, -1.5);
+        assert!(flt.starts_with("volume=25.99dB,alimiter=limit="));
+        assert!(flt.contains("level=false"));
+        assert!(!flt.contains("loudnorm"));
     }
 
     #[test]

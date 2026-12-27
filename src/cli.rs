@@ -3,11 +3,11 @@ use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum DenoiseMode {
-    /// Adaptive FFT denoise tuned to measured noise floor + EQ + gentle leveling + 2-pass loudnorm
+    /// Neural RNNoise (ffmpeg arnndn with cached sh.rnnn, falls back to afftdn if offline) + fixed linear gain + true-peak limiter
     Auto,
-    /// Explicit FFT denoise (same as auto)
+    /// Adaptive FFT denoise (afftdn) + EQ + fixed linear gain + true-peak limiter
     Afftdn,
-    /// Neural RNNoise (ffmpeg arnndn with cached sh.rnnn weights) + EQ + 2-pass loudnorm
+    /// Neural RNNoise (ffmpeg arnndn with cached sh.rnnn) + EQ + fixed linear gain + true-peak limiter
     Rnnoise,
     /// Skip denoising and loudness normalization
     Off,
