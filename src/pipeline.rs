@@ -1,6 +1,7 @@
 use crate::adapters::ffmpeg::{
-    self, burn_ass, clean_audio_two_pass, extract_keyframes_png, extract_raw_wav, normalize_cfr,
-    probe_media, render_preview_frame, render_trimmed_video, resolve_encoder,
+    self, burn_ass, clean_audio_two_pass, extract_keyframes_png, extract_raw_wav,
+    finalize_cut_audio, normalize_cfr, probe_media, render_preview_frame, render_trimmed_video,
+    resolve_encoder,
 };
 use crate::adapters::ollama::OllamaCloudClient;
 use crate::adapters::whisper::{MlxWhisperTranscriber, TranscribeMode, Transcriber};
@@ -295,13 +296,29 @@ pub fn run_with_transcriber(cli: Cli, transcriber: &dyn Transcriber) -> Result<(
     }
 
     // =========================================================================
-    // Stage 3: Frame-Locked PCM Cut + Balanced Select + Pitch-Preserved Speedup
+    // Stage 3: Frame-Locked PCM Cut + Post-Cut Loudnorm + Balanced Select Encode
     // =========================================================================
-    eprintln!("[4/7] Cutting audio (15ms cosine fades) & encoding trimmed video via {encoder}...");
+    eprintln!(
+        "[4/7] Cutting audio (15ms cosine fades), finalizing {:.1} LUFS loudnorm & encoding via {encoder}...",
+        cli.lufs
+    );
     let fps = Ratio::new(edit_plan.fps_num, edit_plan.fps_den.max(1));
     let cut_pcm = cut_audio_with_fades(&clean_pcm, &edit_plan.keep_frames, fps, cli.fade_ms);
     let cut_wav = work_dir.join("cut_audio.wav");
     write_wav(&cut_wav, &cut_pcm)?;
+
+    let final_audio_wav = work_dir.join("final_audio.wav");
+    finalize_cut_audio(
+        &cut_wav,
+        &work_dir,
+        &final_audio_wav,
+        edit_plan.speed,
+        cli.denoise,
+        cli.lufs,
+        cli.true_peak,
+        work_info.sample_rate,
+        work_info.channels,
+    )?;
 
     let trimmed_path = if cli.keep_trimmed || cli.no_captions {
         out_dir.join(format!("{stem}_trimmed.mp4"))
@@ -311,7 +328,7 @@ pub fn run_with_transcriber(cli: Cli, transcriber: &dyn Transcriber) -> Result<(
 
     render_trimmed_video(
         &cfr_video,
-        &cut_wav,
+        &final_audio_wav,
         &trimmed_path,
         &work_dir,
         &edit_plan.keep_frames,
@@ -319,6 +336,7 @@ pub fn run_with_transcriber(cli: Cli, transcriber: &dyn Transcriber) -> Result<(
         edit_plan.speed,
         encoder,
         cli.bitrate.as_deref(),
+        cli.max_height,
     )?;
     let trimmed_info = probe_media(&trimmed_path)?;
 

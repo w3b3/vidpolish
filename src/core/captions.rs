@@ -253,6 +253,8 @@ pub fn build_ass(
     margin_v: u32,
     highlight_bgr: &str,
 ) -> String {
+    let outline = (font_size as f64 * 0.085).clamp(3.5, 12.0);
+    let shadow = (font_size as f64 * 0.055).clamp(2.0, 8.0);
     let mut out = format!(
         "[Script Info]\n\
          ScriptType: v4.00+\n\
@@ -262,7 +264,7 @@ pub fn build_ass(
          ScaledBorderAndShadow: yes\n\n\
          [V4+ Styles]\n\
          Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
-         Style: Social,{font_name},{font_size},{COLOR_WHITE},{highlight_bgr},{COLOR_OUTLINE},{COLOR_SHADOW},-1,0,0,0,100,100,0.5,0,1,5.5,3.5,2,{margin_h},{margin_h},{margin_v},1\n\n\
+         Style: Social,{font_name},{font_size},{COLOR_WHITE},{highlight_bgr},{COLOR_OUTLINE},{COLOR_SHADOW},-1,0,0,0,100,100,0.5,0,1,{outline:.1},{shadow:.1},2,{margin_h},{margin_h},{margin_v},1\n\n\
          [Events]\n\
          Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
     );
@@ -363,9 +365,9 @@ pub fn preset_layout(preset: CaptionPreset, width: u32, height: u32) -> CaptionL
         },
         CaptionPreset::Landscape16x9 | CaptionPreset::Auto => CaptionLayout {
             layout_name: "landscape_16x9".into(),
-            margin_v: ((height as f64 * 0.075).round() as u32).clamp(48, 120),
-            margin_h: ((width as f64 * 0.08).round() as u32).clamp(64, 180),
-            font_size: ((height as f64 * 0.055).round() as u32).clamp(40, 72),
+            margin_v: ((height as f64 * 0.075).round() as u32).clamp(48, 240),
+            margin_h: ((width as f64 * 0.08).round() as u32).clamp(64, 320),
+            font_size: ((height as f64 * 0.052).round() as u32).clamp(42, 140),
             highlight_hex: "#38BDF8".into(),
             reason: "16:9 standard lower-third safe zone".into(),
         },
@@ -374,9 +376,11 @@ pub fn preset_layout(preset: CaptionPreset, width: u32, height: u32) -> CaptionL
 
 /// Clamp LLM/Vision-suggested layout values into safe physical bounds so ASS rendering never breaks.
 pub fn clamp_layout(mut layout: CaptionLayout, width: u32, height: u32) -> CaptionLayout {
+    let min_font = ((height as f64 * 0.025).round() as u32).max(28);
+    let max_font = ((height as f64 * 0.085).round() as u32).max(64);
     layout.margin_v = layout.margin_v.clamp(16, (height / 2).max(32));
     layout.margin_h = layout.margin_h.clamp(24, (width / 5).max(40));
-    layout.font_size = layout.font_size.clamp(28, (width / 10).max(48));
+    layout.font_size = layout.font_size.clamp(min_font, max_font);
     if hex_to_ass_bgr(&layout.highlight_hex, "00").is_err() {
         layout.highlight_hex = "#38BDF8".to_string();
     }

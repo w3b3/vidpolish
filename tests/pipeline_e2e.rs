@@ -279,6 +279,7 @@ fn end_to_end_pipeline_denoises_cuts_speeds_and_burns_captions() {
         apply_edit_plan: None,
         encoder: EncoderChoice::Libx264,
         bitrate: None,
+        max_height: None,
         no_captions: false,
         lang: "en".into(),
         langs: vec![],

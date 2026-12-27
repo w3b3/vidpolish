@@ -140,6 +140,10 @@ pub struct Cli {
     #[arg(long)]
     pub bitrate: Option<String>,
 
+    /// Optional maximum output height in pixels (aspect-preserved downscale-only, e.g. 1080 for 4K captures)
+    #[arg(long)]
+    pub max_height: Option<u32>,
+
     // --- Captions & Translation ---
     /// Skip captioning completely (emit trimmed/cleaned video only)
     #[arg(long)]

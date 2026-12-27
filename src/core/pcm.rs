@@ -250,10 +250,11 @@ pub fn detect_voiced_islands(
     if word_spans.len() < 2 {
         return islands;
     }
-    // An acoustic island must sit clearly above the quiet floor and within speech dynamic range.
-    let active_thresh_db = (profile.noise_floor_db + 10.0)
-        .max(profile.speech_level_db - 22.0)
-        .min(profile.speech_level_db - 6.0);
+    // An acoustic island must sit near real speech energy (rejects quiet keyboard/mouse clicks
+    // at -22..-31 dB while still catching loud -8..-18 dB "um"/"uh" hesitations).
+    let active_thresh_db = (profile.speech_level_db - 10.0)
+        .max(profile.noise_floor_db + 14.0)
+        .min(profile.speech_level_db - 4.0);
     let step = 0.02;
     let guard_margin = 0.06; // stay clear of adjacent word tails/onsets
 
@@ -268,6 +269,21 @@ pub fn detect_voiced_islands(
         let mut peak_db = -120.0f64;
         let mut t = gap_start;
 
+        let mut maybe_push = |s: f64, e: f64, pk: f64| {
+            let len = e - s;
+            if (0.14..=1.60).contains(&len) {
+                let mean_db = audio.window_rms_db(s, e);
+                if mean_db >= active_thresh_db - 2.0 {
+                    islands.push(VoicedIsland {
+                        start: s,
+                        end: e,
+                        peak_rms_db: pk,
+                        gap_index: idx,
+                    });
+                }
+            }
+        };
+
         while t < gap_end {
             let t_next = (t + step).min(gap_end);
             let db = audio.window_rms_db(t, t_next);
@@ -279,29 +295,13 @@ pub fn detect_voiced_islands(
                     peak_db = peak_db.max(db);
                 }
             } else if let Some(s) = island_start.take() {
-                let len = t - s;
-                if (0.12..=1.60).contains(&len) {
-                    islands.push(VoicedIsland {
-                        start: s,
-                        end: t,
-                        peak_rms_db: peak_db,
-                        gap_index: idx,
-                    });
-                }
+                maybe_push(s, t, peak_db);
                 peak_db = -120.0;
             }
             t += step;
         }
         if let Some(s) = island_start {
-            let len = gap_end - s;
-            if (0.12..=1.60).contains(&len) {
-                islands.push(VoicedIsland {
-                    start: s,
-                    end: gap_end,
-                    peak_rms_db: peak_db,
-                    gap_index: idx,
-                });
-            }
+            maybe_push(s, gap_end, peak_db);
         }
     }
 
@@ -530,6 +530,27 @@ mod tests {
         let seam_after = cut.samples[24_000 * 2].abs();
         assert!(seam_before < 500, "seam_before={seam_before}");
         assert!(seam_after < 500, "seam_after={seam_after}");
+    }
+
+    #[test]
+    fn voiced_island_detector_ignores_quiet_typing_clicks() {
+        // Speech at 0.20 (~-17dB), quiet keyboard click at 0.03 (~-33dB), floor at 0.002 (~-57dB)
+        let audio = make_tone_audio(
+            16_000,
+            &[
+                (1.0, 0.20),
+                (0.40, 0.002),
+                (0.25, 0.03),
+                (0.40, 0.002),
+                (1.0, 0.20),
+            ],
+        );
+        let profile = measure_audio_profile(&audio);
+        let islands = detect_voiced_islands(&audio, &[(0.0, 1.0), (2.05, 3.05)], profile);
+        assert!(
+            islands.is_empty(),
+            "quiet typing click should be ignored, got {islands:?}"
+        );
     }
 
     #[test]

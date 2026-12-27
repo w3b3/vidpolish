@@ -403,11 +403,94 @@ fn extract_last_json_block(stderr: &str) -> Option<String> {
     Some(stderr[start..=end].to_string())
 }
 
-/// Render frame-locked cut + sped-up video using balanced binary-tree `select` + cut PCM WAV.
+/// Apply `atempo` speedup to a cut PCM WAV and run 2-pass linear EBU R128 `loudnorm` on the
+/// final sped-up timeline so integrated loudness and true peak stay exact after cutting & speedup.
+#[allow(clippy::too_many_arguments)]
+pub fn finalize_cut_audio(
+    cut_wav: &Path,
+    work_dir: &Path,
+    out_final_wav: &Path,
+    speed: f64,
+    denoise_mode: DenoiseMode,
+    target_lufs: f64,
+    true_peak: f64,
+    sample_rate: u32,
+    channels: u16,
+) -> Result<()> {
+    let atempo = build_atempo_chain(speed)?;
+    let sped_wav = work_dir.join("cut_sped.wav");
+
+    let status = Command::new("ffmpeg")
+        .args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
+        .arg(cut_wav)
+        .args([
+            "-af",
+            &atempo,
+            "-acodec",
+            "pcm_s16le",
+            "-ar",
+            &sample_rate.to_string(),
+            "-ac",
+            &channels.to_string(),
+        ])
+        .arg(&sped_wav)
+        .status()
+        .context("ffmpeg atempo pass on cut WAV failed")?;
+    if !status.success() {
+        bail!("ffmpeg atempo pass failed with {status}");
+    }
+
+    if denoise_mode == DenoiseMode::Off {
+        std::fs::rename(&sped_wav, out_final_wav).or_else(|_| {
+            std::fs::copy(&sped_wav, out_final_wav)?;
+            Ok::<(), std::io::Error>(())
+        })?;
+        return Ok(());
+    }
+
+    // Pass 1: measure EBU R128 on the exact final cut + sped-up audio
+    let pass1_filter =
+        format!("loudnorm=I={target_lufs:.1}:TP={true_peak:.1}:LRA=9:print_format=json");
+    let out1 = Command::new("ffmpeg")
+        .args(["-hide_banner", "-i"])
+        .arg(&sped_wav)
+        .args(["-af", &pass1_filter, "-f", "null", "-"])
+        .output()
+        .context("ffmpeg final loudnorm pass 1 failed")?;
+    let stderr1 = String::from_utf8_lossy(&out1.stderr);
+    let json_block = extract_last_json_block(&stderr1)
+        .context("Failed to parse final loudnorm pass-1 JSON from ffmpeg stderr")?;
+    let stats: LoudnormStats = serde_json::from_str(&json_block)?;
+
+    // Pass 2: linear loudness normalization
+    let pass2_filter = build_loudnorm_pass2(target_lufs, true_peak, &stats);
+    let status2 = Command::new("ffmpeg")
+        .args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
+        .arg(&sped_wav)
+        .args([
+            "-af",
+            &pass2_filter,
+            "-acodec",
+            "pcm_s16le",
+            "-ar",
+            &sample_rate.to_string(),
+            "-ac",
+            &channels.to_string(),
+        ])
+        .arg(out_final_wav)
+        .status()
+        .context("ffmpeg final loudnorm pass 2 failed")?;
+    if !status2.success() {
+        bail!("ffmpeg final loudnorm pass 2 exited with {status2}");
+    }
+    Ok(())
+}
+
+/// Render frame-locked cut + sped-up video using balanced binary-tree `select` + finalized PCM WAV.
 #[allow(clippy::too_many_arguments)]
 pub fn render_trimmed_video(
     cfr_video: &Path,
-    cut_wav: &Path,
+    final_audio_wav: &Path,
     out_mp4: &Path,
     work_dir: &Path,
     keeps: &[(u64, u64)],
@@ -415,6 +498,7 @@ pub fn render_trimmed_video(
     speed: f64,
     encoder: &str,
     bitrate: Option<&str>,
+    max_height: Option<u32>,
 ) -> Result<()> {
     let terms: Vec<String> = keeps
         .iter()
@@ -423,21 +507,26 @@ pub fn render_trimmed_video(
     let select_expr = build_balanced_select(&terms)?;
     let fps_f = info.fps_f64();
     let fps_str = format!("{}/{}", info.fps_num, info.fps_den);
-    let vfilter =
-        format!("select='{select_expr}',setpts=(N/({fps_f:.6}*{speed:.6}))/TB,fps={fps_str}");
+    let scale_suffix = match max_height {
+        Some(mh) if mh > 0 && info.height > mh => {
+            let even_h = (mh / 2) * 2;
+            format!(",scale=-2:{even_h}")
+        }
+        _ => String::new(),
+    };
+    let vfilter = format!(
+        "select='{select_expr}',setpts=(N/({fps_f:.6}*{speed:.6}))/TB,fps={fps_str}{scale_suffix}"
+    );
     let vfilter_path = work_dir.join("vfilter.txt");
     std::fs::write(&vfilter_path, &vfilter)?;
-
-    let atempo = build_atempo_chain(speed)?;
 
     let status = Command::new("ffmpeg")
         .args(["-y", "-hide_banner", "-loglevel", "warning", "-stats", "-i"])
         .arg(cfr_video)
         .arg("-i")
-        .arg(cut_wav)
+        .arg(final_audio_wav)
         .args(["-map", "0:v:0", "-map", "1:a:0", "-filter_script:v"])
         .arg(&vfilter_path)
-        .args(["-af", &atempo])
         .args(video_encoder_args(encoder, bitrate, info.bit_rate))
         .args(["-pix_fmt", "yuv420p"])
         .args(color_args(info))

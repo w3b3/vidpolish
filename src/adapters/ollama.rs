@@ -231,24 +231,30 @@ impl OllamaCloudClient {
             imgs.push(base64::engine::general_purpose::STANDARD.encode(bytes));
         }
 
-        let system = "You are an expert motion designer placing burned-in social video captions (ASS format, bottom-center Alignment=2). \
-            Given 3 keyframes from a video and its exact pixel resolution (PlayResX x PlayResY), choose: \
+        let suggested_font_lo = ((height as f64 * 0.042).round() as u32).max(40);
+        let suggested_font_hi = ((height as f64 * 0.056).round() as u32).max(52);
+        let system = format!(
+            "You are an expert motion designer placing burned-in social video captions (ASS format, bottom-center Alignment=2). \
+            Given 3 keyframes from a video and its exact pixel resolution (PlayResX={width}, PlayResY={height}), choose: \
             - layout_name: one of 'ios_simulator', 'linkedin_4x5', 'reels_9x16', 'landscape_16x9', 'custom' \
-            - margin_v: bottom margin in pixels (in PlayResY coordinates!) so 2-line captions NEVER overlap faces, chins, iOS bottom tab bars, simulator toolbars, or branded footers. \
-              IMPORTANT: If there is a clean dark/black letterbox strip at the very bottom below a simulator/device toolbar (at least ~110px tall), place captions cleanly inside that bottom black strip (margin_v ~ 24-36, font_size ~ 44-50) so ZERO app UI is covered! \
+            - margin_v: bottom margin in PlayResY pixels so 2-line captions NEVER overlap faces, chins, iOS bottom tab bars, simulator toolbars, or branded footers. \
+              IMPORTANT: If there is a clean dark/black letterbox strip at the very bottom below a simulator/device toolbar (at least ~6% of PlayResY tall), place captions cleanly inside that bottom black strip (margin_v ~ 24-36, font_size ~ 44-50 on ~1900p portrait) so ZERO app UI is covered! \
               If there is a bottom branded footer banner (like a 135px LinkedIn frame footer), place captions clearly ABOVE the footer (~margin_v = footer_height + 55). \
-            - margin_h: horizontal safe margin in pixels (44-80) \
-            - font_size: ASS font size in PlayResY pixels (44-68, scaled to width) \
+            - margin_h: horizontal safe margin in PlayResX pixels ({}-{}) \
+            - font_size: ASS font size in PlayResY pixels — scale proportionally to PlayResY! For this {width}x{height} video use roughly {suggested_font_lo}-{suggested_font_hi} (or slightly smaller ~44-50 if fitting inside a narrow bottom letterbox strip). \
             - highlight_hex: 6-digit '#RRGGBB' active-word accent color matching the video's brand palette with high contrast against the dark outline/background (bright, legible hue like #34D399 emerald, #38BDF8 sky blue, #FBBF24 amber). \
             - reason: one short sentence. \
-            Return ONLY valid JSON with keys: layout_name, margin_v, margin_h, font_size, highlight_hex, reason.";
+            Return ONLY valid JSON with keys: layout_name, margin_v, margin_h, font_size, highlight_hex, reason.",
+            ((width as f64 * 0.045).round() as u32).max(36),
+            ((width as f64 * 0.08).round() as u32).max(72),
+        );
 
         let user = format!(
             "Video resolution: PlayResX={width}, PlayResY={height}. Analyze these {} keyframes and return the optimal caption layout JSON.",
             imgs.len()
         );
 
-        let val = self.chat_json(Some(&self.vision_model), system, &user, Some(imgs))?;
+        let val = self.chat_json(Some(&self.vision_model), &system, &user, Some(imgs))?;
         let raw_layout = CaptionLayout {
             layout_name: val["layout_name"].as_str().unwrap_or("custom").to_string(),
             margin_v: val["margin_v"].as_u64().unwrap_or(120) as u32,
