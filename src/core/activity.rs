@@ -141,11 +141,13 @@ impl ActivityTrack {
             }
         }
         let (fx0, fx1) = (focus.x / cell_w, (focus.x + focus.w) / cell_w);
+        // Positive: cells shared with the focus. Negative: distance to it.
+        let overlap = |r: &(usize, usize)| (r.1 as f64).min(fx1) - (r.0 as f64).max(fx0);
         // Icons in a sidebar are not a column worth framing.
-        let (a, b) = runs.into_iter().filter(|r| r.1 - r.0 >= 4).min_by(|p, q| {
-            let gap = |r: &(usize, usize)| (r.0 as f64 - fx1).max(fx0 - r.1 as f64).max(0.0);
-            gap(p).total_cmp(&gap(q))
-        })?;
+        let (a, b) = runs
+            .into_iter()
+            .filter(|r| r.1 - r.0 >= 4)
+            .max_by(|p, q| overlap(p).total_cmp(&overlap(q)))?;
         Some((a as f64 * cell_w, (b as f64 * cell_w).min(src_w)))
     }
 
@@ -347,6 +349,28 @@ mod tests {
             (960.0..=1000.0).contains(&a) && (2200.0..=2240.0).contains(&b),
             "{a} {b}"
         );
+    }
+
+    #[test]
+    fn content_column_is_the_one_most_of_the_activity_is_in() {
+        // Sidebar at x 0..48, document at x 80..256; a scroll changes parts of both.
+        let (w, h) = (320, 200);
+        let mut f = vec![255u8; w * h];
+        for y in (0..h).filter(|y| y % 8 < 4) {
+            for x in (0..48).chain(80..256) {
+                f[y * w + x] = if x % 3 == 0 { 0 } else { 255 };
+            }
+        }
+        let mut tr = ActivityTrack::new(w, h);
+        tr.observe(&f);
+        let scroll = Rect {
+            x: 0.0,
+            y: 100.0,
+            w: 1900.0,
+            h: 1000.0,
+        };
+        let (a, b) = tr.content_column(0.0, &scroll, 3200.0, 2000.0).unwrap();
+        assert!(a >= 720.0 && b >= 2500.0, "{a} {b}");
     }
 
     fn page_like() -> ActivityTrack {

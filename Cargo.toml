@@ -1,6 +1,6 @@
 [package]
 name = "vidpolish"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 rust-version = "1.85"
 description = "Turn one screen recording into a YouTube (16:9) and a LinkedIn (vertical) video: neural denoise, silence and filler cutting, activity-following camera, captions and QA"
