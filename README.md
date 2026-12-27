@@ -11,10 +11,19 @@ Single-command Rust video optimization pipeline for macOS / Apple Silicon record
 5. **Proofread, multi-language translation & Vision-guided captions:** Re-transcribes the final cut with `mlx-whisper`, proofreads ASR typos & drops trailing hallucinations via Ollama Cloud, optionally translates into one or more locales (`--langs pt-BR,en-CA`), analyzes 3 keyframes with **Ollama Cloud Vision** to pick a zero-overlap safe zone + brand accent hex, and burns active-word-highlighted ASS captions (`-c:a copy`).
 6. **Automated QA gate:** Verifies A/V drift `< 50 ms`, CFR, integrated loudness within `±1.8 LU`, true peak `≤ -0.8 dBFS`, and valid `.srt` cues.
 
+## Prerequisites
+
+- **Rust** (`>= 1.85`)
+- **FFmpeg** (with `libass` and `h264_videotoolbox` on macOS or `libx264` elsewhere)
+- **[uv](https://docs.astral.sh/uv/)** (runs `mlx-whisper` on Apple Silicon automatically)
+- **Ollama Cloud** (optional — local signed-in `ollama` daemon with `glm-5.3-flash:cloud` / `deepseek-v4.1-flash:cloud`, or `OLLAMA_API_KEY` against `https://ollama.com`; pass `--no-llm` for 100% offline deterministic mode)
+
 ## Install
 
 ```bash
-cargo install --path /Users/ds/dev/repos/vidpolish
+git clone https://github.com/w3b3/vidpolish.git
+cd vidpolish
+cargo install --path .
 ```
 
 ## Examples
