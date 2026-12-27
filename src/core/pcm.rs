@@ -171,6 +171,49 @@ pub fn write_wav(path: &Path, audio: &PcmAudio) -> Result<()> {
     Ok(())
 }
 
+/// If stereo audio has one dead/unplugged channel (classic Focusrite Scarlett Solo / USB
+/// interface recording where XLR mic is on Ch 1 and Ch 2 is empty line-in: `|rms_L - rms_R| > 25 dB`
+/// and quiet channel `< -60 dBFS`), duplicate the active channel to both L and R in-place.
+/// Returns `Some("L->L+R")` or `Some("R->L+R")` when fixed, `None` for normal stereo/mono.
+pub fn fix_dead_stereo_channel(audio: &mut PcmAudio) -> Option<&'static str> {
+    if audio.channels != 2 || audio.samples.len() < 4 {
+        return None;
+    }
+    let n_frames = audio.num_frames();
+    let mut sum_l = 0.0f64;
+    let mut sum_r = 0.0f64;
+    for frame in audio.samples.chunks_exact(2) {
+        let l = frame[0] as f64;
+        let r = frame[1] as f64;
+        sum_l += l * l;
+        sum_r += r * r;
+    }
+    let rms_db = |sum_sq: f64| -> f64 {
+        let rms = (sum_sq / n_frames as f64).sqrt() / 32768.0;
+        if rms <= 1e-6 {
+            -120.0
+        } else {
+            20.0 * rms.log10()
+        }
+    };
+    let db_l = rms_db(sum_l);
+    let db_r = rms_db(sum_r);
+
+    if db_l - db_r > 25.0 && db_r < -60.0 {
+        for frame in audio.samples.chunks_exact_mut(2) {
+            frame[1] = frame[0];
+        }
+        Some("L->L+R")
+    } else if db_r - db_l > 25.0 && db_l < -60.0 {
+        for frame in audio.samples.chunks_exact_mut(2) {
+            frame[0] = frame[1];
+        }
+        Some("R->L+R")
+    } else {
+        None
+    }
+}
+
 /// Measure noise floor (10th percentile) and speech level (90th percentile) in 50 ms frames.
 pub fn measure_audio_profile(audio: &PcmAudio) -> AudioProfile {
     let dur = audio.duration_sec();
@@ -550,6 +593,51 @@ mod tests {
         assert!(
             islands.is_empty(),
             "quiet typing click should be ignored, got {islands:?}"
+        );
+    }
+
+    #[test]
+    fn fix_dead_stereo_channel_centers_single_channel_mic_and_preserves_stereo() {
+        // Left-only mic (Ch1 active, Ch2 dead silence)
+        let mut left_only = PcmAudio {
+            sample_rate: 48_000,
+            channels: 2,
+            samples: (0..4800).flat_map(|_| [4000i16, 0i16]).collect(),
+        };
+        assert_eq!(fix_dead_stereo_channel(&mut left_only), Some("L->L+R"));
+        assert!(
+            left_only
+                .samples
+                .chunks_exact(2)
+                .all(|f| f[0] == 4000 && f[1] == 4000)
+        );
+
+        // Right-only mic
+        let mut right_only = PcmAudio {
+            sample_rate: 48_000,
+            channels: 2,
+            samples: (0..4800).flat_map(|_| [0i16, -3500i16]).collect(),
+        };
+        assert_eq!(fix_dead_stereo_channel(&mut right_only), Some("R->L+R"));
+        assert!(
+            right_only
+                .samples
+                .chunks_exact(2)
+                .all(|f| f[0] == -3500 && f[1] == -3500)
+        );
+
+        // Balanced stereo (should NOT be touched)
+        let mut balanced = PcmAudio {
+            sample_rate: 48_000,
+            channels: 2,
+            samples: (0..4800).flat_map(|_| [4000i16, 2500i16]).collect(),
+        };
+        assert_eq!(fix_dead_stereo_channel(&mut balanced), None);
+        assert!(
+            balanced
+                .samples
+                .chunks_exact(2)
+                .all(|f| f[0] == 4000 && f[1] == 2500)
         );
     }
 
