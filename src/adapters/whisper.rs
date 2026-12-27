@@ -49,10 +49,11 @@ impl MlxWhisperTranscriber {
     }
 
     fn run_script(&self, media_path: &Path, lang: &str, out_json: &Path, mode: &str) -> Result<()> {
-        // The helper runs in another directory, so a local model needs its full path.
-        let model = match Path::new(&self.model) {
-            p if p.exists() => absolute(p)?,
-            p => p.to_path_buf(),
+        // Only an explicit path is local: a folder that happens to be named like the model repo
+        // must not be loaded instead of it.
+        let model = match self.model.starts_with(['/', '.']) {
+            true => absolute(&self.model)?,
+            false => self.model.clone().into(),
         };
         run_helper(
             &["mlx-whisper==0.4.3"],

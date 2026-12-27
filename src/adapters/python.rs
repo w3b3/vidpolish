@@ -1,4 +1,5 @@
 //! Runs the bundled Python helpers through `uv`.
+use crate::adapters::cache_dir;
 use anyhow::{Context, Result, bail};
 use std::ffi::OsStr;
 use std::process::Command;
@@ -12,7 +13,8 @@ const RESOLVED_AS_OF: &str = "2026-12-20T00:00:00Z";
 /// what is executed: the helper starts in an empty private directory, Python runs isolated (`-I`
 /// drops the current directory and `PYTHON*` from the import path) and uv ignores config files.
 pub fn run_helper(packages: &[&str], script: &str, args: &[&OsStr]) -> Result<()> {
-    let cwd = tempfile::tempdir()?;
+    // uv also looks for a `.venv` in every parent directory, and anyone can write to `/tmp`.
+    let cwd = tempfile::tempdir_in(cache_dir("run")?)?;
     let mut cmd = Command::new("uv");
     cmd.args(["run", "-q", "--no-project", "--no-config", "--no-env-file"])
         .args(["--exclude-newer", RESOLVED_AS_OF]);
@@ -24,6 +26,8 @@ pub fn run_helper(packages: &[&str], script: &str, args: &[&OsStr]) -> Result<()
         .args(args)
         .current_dir(cwd.path())
         .env_remove("OLLAMA_API_KEY")
+        .env_remove("VIRTUAL_ENV")
+        .env_remove("CONDA_PREFIX")
         .status()
         .context("Failed to launch `uv`")?;
     if !status.success() {

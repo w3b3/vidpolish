@@ -1,4 +1,5 @@
 //! Voice extraction and cleanup.
+use crate::adapters::cache_dir;
 use crate::adapters::ffmpeg::{filter_wav, normalize_loudness};
 use crate::cli::DenoiseMode;
 use crate::core::filtergraph::{Denoiser, build_voice_filter};
@@ -41,13 +42,6 @@ pub fn extract_voice(media: &Path) -> Result<Option<PcmAudio>> {
         .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
         .collect();
     Ok(to_voice_track(&samples, 2, 48_000))
-}
-
-fn cache_dir() -> Result<PathBuf> {
-    let home = std::env::var_os("HOME").context("HOME is not set")?;
-    let dir = PathBuf::from(home).join(".cache/vidpolish/models");
-    std::fs::create_dir_all(&dir)?;
-    Ok(dir)
 }
 
 fn download(url: &str) -> Result<Vec<u8>> {
@@ -99,7 +93,7 @@ fn deep_filter() -> Result<PathBuf> {
         bail!("DeepFilterNet3 is only bundled for Apple Silicon");
     }
     let (name, url, sha) = DEEP_FILTER;
-    pinned_file(&cache_dir()?, name, sha, 0o755, || {
+    pinned_file(&cache_dir("models")?, name, sha, 0o755, || {
         eprintln!("      Downloading DeepFilterNet3 (28 MB, once)...");
         download(url)
     })
@@ -107,7 +101,7 @@ fn deep_filter() -> Result<PathBuf> {
 
 fn rnnoise_model() -> Result<PathBuf> {
     let (name, url, sha) = RNNOISE;
-    pinned_file(&cache_dir()?, name, sha, 0o644, || download(url))
+    pinned_file(&cache_dir("models")?, name, sha, 0o644, || download(url))
 }
 
 fn run_deep_filter(input: &Path, work_dir: &Path) -> Result<PathBuf> {
