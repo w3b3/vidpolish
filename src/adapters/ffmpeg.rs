@@ -3,7 +3,9 @@ use crate::core::filtergraph::{
     build_atempo_chain, build_balanced_select, build_denoise_filter, build_downscale_filter,
     build_linear_loudness_filter, ffmpeg_escape_filter_path,
 };
-use crate::core::pcm::{AudioProfile, measure_audio_profile, read_wav};
+use crate::core::pcm::{
+    AudioProfile, fix_dead_stereo_channel, measure_audio_profile, read_wav, write_wav,
+};
 use anyhow::{Context, Result, bail};
 use num_rational::Ratio;
 use serde::{Deserialize, Serialize};
@@ -392,11 +394,19 @@ pub fn clean_audio_two_pass(
     sample_rate: u32,
     channels: u16,
 ) -> Result<(AudioProfile, AudioProfile)> {
-    let raw_pcm = read_wav(raw_wav)?;
+    let mut raw_pcm = read_wav(raw_wav)?;
+    let centered_wav = work_dir.join("raw_centered.wav");
+    let effective_raw: &Path = if let Some(dir) = fix_dead_stereo_channel(&mut raw_pcm) {
+        eprintln!("      Dead stereo channel detected -> auto-centered mono mic ({dir})");
+        write_wav(&centered_wav, &raw_pcm)?;
+        &centered_wav
+    } else {
+        raw_wav
+    };
     let before_profile = measure_audio_profile(&raw_pcm);
 
     if mode == DenoiseMode::Off {
-        std::fs::copy(raw_wav, out_clean_wav)?;
+        std::fs::copy(effective_raw, out_clean_wav)?;
         return Ok((before_profile, before_profile));
     }
 
@@ -415,7 +425,7 @@ pub fn clean_audio_two_pass(
 
     let status = Command::new("ffmpeg")
         .args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
-        .arg(raw_wav)
+        .arg(effective_raw)
         .args([
             "-af",
             &denoise_filter,
