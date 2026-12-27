@@ -1,8 +1,9 @@
 //! Virtual camera: decides which part of a wide screen recording a vertical viewport shows.
 //!
 //! Three framings: wide (as much of the screen as is changing), full height (a page scrolls or
-//! loads) and close (typing, clicking, a form). Videos open on the whole screen. A shot is framed for all the activity it covers and lined up with the text
-//! column it is about, so the camera moves once per topic and does not slice lines in half.
+//! loads) and close (typing, clicking, a form). Videos open on the whole screen. A shot is framed
+//! for all the activity it covers and lined up with the text column it is about, so the camera
+//! moves once per topic and does not slice lines in half.
 use crate::core::activity::{ActivityTrack, Rect};
 use crate::core::timeline::Timeline;
 
@@ -10,6 +11,9 @@ const WINDOW: f64 = 0.5;
 const MIN_SHOT: f64 = 2.5;
 const SETTLE: f64 = 1.5;
 const EASE: f64 = 0.8;
+/// Motion that never leaves a spot this wide (share of the source width, two analysis cells) is a
+/// spinner or an animated icon. Typing and pointing travel.
+const SPOT: f64 = 0.051;
 /// Activity must stay inside this share of the crop, otherwise the camera reframes.
 const SAFE: f64 = 0.75;
 
@@ -243,6 +247,7 @@ fn group_shots(f: &Framer, boxes: &[Option<Rect>]) -> Vec<Shot> {
         }
         if let Some((since, focus)) = pending
             && t + WINDOW - since >= SETTLE
+            && focus.w.max(focus.h) > f.src_w * SPOT
         {
             shots.push(Shot {
                 start: since,
@@ -349,6 +354,14 @@ mod tests {
         let tr = track(30.0, |_| Some((270, 140, 40, 50)));
         let cam = Camera::follow(&tr, &realtime(30), SRC, VIEW);
         assert_eq!(cam.shots.len(), 1);
+    }
+
+    #[test]
+    fn an_icon_animating_in_place_does_not_attract_the_camera() {
+        // A 16 px avatar that moves 2 s out of every 6: too rarely to count as constant motion.
+        let tr = track(40.0, |t| (t % 6.0 > 4.0).then_some((0, 8, 16, 16)));
+        let cam = Camera::follow(&tr, &realtime(40), SRC, VIEW);
+        assert_eq!(cam.shots.len(), 1, "{:?}", cam.shots);
     }
 
     #[test]
