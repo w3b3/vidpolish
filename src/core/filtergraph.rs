@@ -85,23 +85,28 @@ pub fn build_denoise_filter(
     )
 }
 
-/// Build a strictly linear (constant-gain) loudness + lookahead true-peak limiter chain.
+/// Build a strictly linear (constant-gain) loudness + 4x oversampled true-peak limiter chain.
 ///
 /// Unlike FFmpeg's `loudnorm` (which silently falls back to aggressive dynamic AGC when
 /// linear gain would clip transients, pumping quiet pauses by +35 dB), this applies a
 /// constant `volume` gain across the entire timeline and catches only brief peaks with
-/// `alimiter` (`level=false` disables auto-leveling).
+/// 4x oversampled `alimiter` (`aresample=192000 -> alimiter -> aresample=48000`, `level=false`),
+/// plus `0.5 dB` AAC encoding headroom so final rendered AAC true peak stays below `true_peak_db`.
 pub fn build_linear_loudness_filter(
     measured_lufs: f64,
     target_lufs: f64,
     true_peak_db: f64,
 ) -> String {
     let gain_db = (target_lufs - measured_lufs).clamp(-24.0, 32.0);
-    // Keep a tiny 0.1 dB safety margin below target true peak so AAC encode never overshoots.
+    // 0.5 dB AAC inter-sample headroom below target true peak.
     let tp_lin = 10.0_f64
-        .powf((true_peak_db - 0.1) / 20.0)
+        .powf((true_peak_db - 0.5) / 20.0)
         .clamp(0.0625, 0.99);
-    format!("volume={gain_db:.2}dB,alimiter=limit={tp_lin:.5}:attack=5:release=50:level=false")
+    format!(
+        "volume={gain_db:.2}dB,aresample=192000,\
+         alimiter=limit={tp_lin:.5}:attack=5:release=50:level=false,\
+         aresample=48000"
+    )
 }
 
 pub fn ffmpeg_escape_filter_path(p: &Path) -> String {
@@ -194,10 +199,10 @@ mod tests {
     }
 
     #[test]
-    fn linear_loudness_filter_uses_fixed_volume_and_lookahead_limiter() {
+    fn linear_loudness_filter_uses_fixed_volume_and_oversampled_limiter() {
         let flt = build_linear_loudness_filter(-40.99, -15.0, -1.5);
-        assert!(flt.starts_with("volume=25.99dB,alimiter=limit="));
-        assert!(flt.contains("level=false"));
+        assert!(flt.starts_with("volume=25.99dB,aresample=192000,alimiter=limit=0.79433:"));
+        assert!(flt.contains("level=false,aresample=48000"));
         assert!(!flt.contains("loudnorm"));
     }
 
