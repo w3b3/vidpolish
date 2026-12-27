@@ -1,10 +1,10 @@
 use crate::adapters::ffmpeg::run_ffmpeg;
+use crate::adapters::python::run_helper;
 use crate::core::captions::{TranscriptDoc, TranscriptSegment};
 use crate::core::cuts::WordToken;
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
-use std::path::Path;
-use std::process::Command;
+use std::path::{Path, absolute};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TranscribeMode {
@@ -49,22 +49,22 @@ impl MlxWhisperTranscriber {
     }
 
     fn run_script(&self, media_path: &Path, lang: &str, out_json: &Path, mode: &str) -> Result<()> {
-        let status = Command::new("uv")
-            .args(["run", "-q", "--no-project"])
-            .args(["--with", "mlx-whisper", "python3", "-c"])
-            .arg(include_str!("transcribe.py"))
-            .arg(media_path)
-            .arg(lang)
-            .arg(&self.model)
-            .arg(out_json)
-            .arg(mode)
-            .status()
-            .context("Failed to launch `uv run --with mlx-whisper`")?;
-
-        if !status.success() {
-            bail!("mlx-whisper exited with {status}");
-        }
-        Ok(())
+        // The helper runs in another directory, so a local model needs its full path.
+        let model = match Path::new(&self.model) {
+            p if p.exists() => absolute(p)?,
+            p => p.to_path_buf(),
+        };
+        run_helper(
+            &["mlx-whisper==0.4.3"],
+            include_str!("transcribe.py"),
+            &[
+                absolute(media_path)?.as_os_str(),
+                lang.as_ref(),
+                model.as_os_str(),
+                absolute(out_json)?.as_os_str(),
+                mode.as_ref(),
+            ],
+        )
     }
 }
 
@@ -171,15 +171,11 @@ impl Transcriber for MlxWhisperTranscriber {
                 .arg(&wav);
         })?;
         let json = work_dir.join("speech_ranges.json");
-        let status = Command::new("uv")
-            .args(["run", "-q", "--no-project", "--with", "pysilero-vad==3.4.1"])
-            .args(["python3", "-c", include_str!("speech_ranges.py")])
-            .args([&wav, &json])
-            .status()
-            .context("Failed to launch uv")?;
-        if !status.success() {
-            bail!("voice detection exited with {status}");
-        }
+        run_helper(
+            &["pysilero-vad==3.4.1"],
+            include_str!("speech_ranges.py"),
+            &[absolute(&wav)?.as_os_str(), absolute(&json)?.as_os_str()],
+        )?;
         Ok(serde_json::from_str(&std::fs::read_to_string(json)?)?)
     }
 

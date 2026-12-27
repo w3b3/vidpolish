@@ -13,9 +13,10 @@ const DEEP_FILTER: (&str, &str, &str) = (
     "https://github.com/Rikorose/DeepFilterNet/releases/download/v0.5.6/deep-filter-0.5.6-aarch64-apple-darwin",
     "4601e7f4e4c03e59a4c5b5000216ef3add3e808799cfccd95e14e83ea4611081",
 );
-const RNNOISE: (&str, &str) = (
+const RNNOISE: (&str, &str, &str) = (
     "sh.rnnn",
-    "https://raw.githubusercontent.com/GregorR/rnnoise-models/master/somnolent-hogwash-2018-09-01/sh.rnnn",
+    "https://raw.githubusercontent.com/GregorR/rnnoise-models/3eee541a283fd3b8f81b85b1748e3b9ccbefa04d/somnolent-hogwash-2018-09-01/sh.rnnn",
+    "70bb6685eb0c2a1d18e2918dca3fbfbd39317010b1802eb1b6ea73a92f3fdec0",
 );
 
 /// Decode the audio of `media` to a single voice channel, or `None` when nobody speaks.
@@ -65,43 +66,48 @@ fn sha256_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
-/// Cached DeepFilterNet3 executable. The hash is checked on every run because the file is executed.
-fn deep_filter() -> Result<PathBuf> {
-    if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-        bail!("DeepFilterNet3 is only bundled for Apple Silicon");
-    }
-    let (name, url, sha) = DEEP_FILTER;
-    let path = cache_dir()?.join(name);
+/// `dir/name` with exactly the pinned content, fetched if it is missing or was altered.
+/// Checked on every run because these files are executed or parsed by native code.
+fn pinned_file(
+    dir: &Path,
+    name: &str,
+    sha: &str,
+    mode: u32,
+    fetch: impl FnOnce() -> Result<Vec<u8>>,
+) -> Result<PathBuf> {
+    let path = dir.join(name);
     if std::fs::read(&path).is_ok_and(|b| sha256_hex(&b) == sha) {
         return Ok(path);
     }
-    eprintln!("      Downloading DeepFilterNet3 (28 MB, once)...");
-    let bytes = download(url)?;
+    let bytes = fetch()?;
     if sha256_hex(&bytes) != sha {
-        bail!("DeepFilterNet3 download does not match its pinned SHA-256");
+        bail!("download of {name} does not match its pinned SHA-256");
     }
     let tmp = path.with_extension("part");
     std::fs::write(&tmp, &bytes)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))?;
     }
     std::fs::rename(&tmp, &path)?;
     Ok(path)
 }
 
-fn rnnoise_model() -> Result<PathBuf> {
-    let (name, url) = RNNOISE;
-    let path = cache_dir()?.join(name);
-    if !std::fs::metadata(&path).is_ok_and(|m| m.len() > 10_000) {
-        let bytes = download(url)?;
-        if bytes.len() < 10_000 {
-            bail!("RNNoise model download is truncated");
-        }
-        std::fs::write(&path, bytes)?;
+fn deep_filter() -> Result<PathBuf> {
+    if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        bail!("DeepFilterNet3 is only bundled for Apple Silicon");
     }
-    Ok(path)
+    let (name, url, sha) = DEEP_FILTER;
+    pinned_file(&cache_dir()?, name, sha, 0o755, || {
+        eprintln!("      Downloading DeepFilterNet3 (28 MB, once)...");
+        download(url)
+    })
+}
+
+fn rnnoise_model() -> Result<PathBuf> {
+    let (name, url, sha) = RNNOISE;
+    pinned_file(&cache_dir()?, name, sha, 0o644, || download(url))
 }
 
 fn run_deep_filter(input: &Path, work_dir: &Path) -> Result<PathBuf> {
@@ -170,4 +176,26 @@ pub fn clean_voice(
     let out = work_dir.join("voice_clean.wav");
     normalize_loudness(&shaped, &out, work_dir, lufs, true_peak)?;
     Ok((read_wav(&out)?, name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn altered_files_are_replaced_and_wrong_downloads_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let sha = sha256_hex(b"good");
+        let path = dir.path().join("model");
+        std::fs::write(&path, "tampered").unwrap();
+
+        let refused = pinned_file(dir.path(), "model", &sha, 0o644, || Ok(b"evil".to_vec()));
+        assert!(refused.is_err());
+
+        let got = pinned_file(dir.path(), "model", &sha, 0o644, || Ok(b"good".to_vec())).unwrap();
+        assert_eq!(std::fs::read(got).unwrap(), b"good");
+
+        let cached = pinned_file(dir.path(), "model", &sha, 0o644, || bail!("not needed"));
+        assert_eq!(cached.unwrap(), path);
+    }
 }
