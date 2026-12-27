@@ -1,211 +1,155 @@
+use crate::core::layout::Format;
 use clap::{Parser, ValueEnum};
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum DenoiseMode {
-    /// Neural RNNoise (ffmpeg arnndn with cached sh.rnnn, falls back to afftdn if offline) + fixed linear gain + true-peak limiter
+    /// DeepFilterNet3, then RNNoise, then FFT denoise, whichever is available first
     Auto,
-    /// Adaptive FFT denoise (afftdn) + EQ + fixed linear gain + true-peak limiter
-    Afftdn,
-    /// Neural RNNoise (ffmpeg arnndn with cached sh.rnnn) + EQ + fixed linear gain + true-peak limiter
+    Deepfilter,
     Rnnoise,
-    /// Skip denoising and loudness normalization
+    Afftdn,
+    /// Leave the audio as recorded: no denoise, no loudness normalization
     Off,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum CaptionPreset {
-    /// Use Ollama Cloud Vision on 3 keyframes (falls back to aspect-ratio heuristic if --no-vision/--no-llm)
-    Auto,
-    /// Portrait iOS Simulator screen recording (captions in lower black bezel below toolbar)
-    IosSim,
-    /// 4:5 LinkedIn OBS talking-head frame (1080x1350 with bottom footer)
-    Linkedin4x5,
-    /// 9:16 Reels / Shorts / TikTok vertical safe zone
-    Reels9x16,
-    /// 16:9 standard landscape video
-    Landscape16x9,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum EncoderChoice {
-    Auto,
-    Videotoolbox,
-    Libx264,
+pub enum BurnCaptions {
+    /// Vertical outputs only; YouTube gets a clean picture plus the .srt
+    Vertical,
+    All,
+    None,
 }
 
 #[derive(Debug, Clone, Parser)]
 #[command(
     name = "vidpolish",
     version,
-    about = "One-command video optimization: denoise, loudnorm, filler/silence trim, speedup, vision-guided captions & translation"
+    about = "Turn one screen recording into a YouTube (16:9) and a LinkedIn (vertical) video"
 )]
 pub struct Cli {
-    /// Input video file (.mov, .mp4, .mkv)
+    /// Recording to polish (QuickTime, macOS screen capture, OBS...)
     pub input: PathBuf,
 
-    /// Explicit final captioned MP4 output path (default: <out-dir>/<stem>_cc.mp4)
-    #[arg(short, long)]
-    pub output: Option<PathBuf>,
+    /// Outputs to render
+    #[arg(short, long, value_enum, value_delimiter = ',', default_values_t = [Format::Youtube, Format::Linkedin])]
+    pub formats: Vec<Format>,
 
-    /// Output directory for all generated files (default: same directory as input)
-    #[arg(long)]
+    /// Where to write results (default: next to the input)
+    #[arg(short, long)]
     pub out_dir: Option<PathBuf>,
 
-    /// Persistent working directory to cache intermediate artifacts (speeds up re-runs)
+    /// Keep intermediate files here; transcripts are reused on the next run
     #[arg(long)]
     pub work_dir: Option<PathBuf>,
 
-    /// Keep intermediate <stem>_trimmed.mp4 alongside captioned output
-    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
-    pub keep_trimmed: bool,
+    /// Render only the first N seconds, for a quick look
+    #[arg(long, value_name = "SECONDS")]
+    pub preview: Option<f64>,
+
+    // --- Picture ---
+    /// Always show the whole screen in vertical outputs instead of zooming to the action
+    #[arg(long)]
+    pub no_follow: bool,
+
+    /// Output frame rate
+    #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u32).range(10..=60))]
+    pub fps: u32,
+
+    /// x264 quality (lower is better and bigger)
+    #[arg(long, default_value_t = 18)]
+    pub crf: u32,
 
     // --- Audio ---
-    /// Audio denoise + cleanup mode
     #[arg(long, value_enum, default_value_t = DenoiseMode::Auto)]
     pub denoise: DenoiseMode,
 
-    /// Target integrated loudness in LUFS (2-pass linear loudnorm)
-    #[arg(long, default_value_t = -15.0)]
+    /// Integrated loudness target (LUFS)
+    #[arg(long, default_value_t = -14.0, allow_hyphen_values = true)]
     pub lufs: f64,
 
-    /// Target true peak ceiling in dBTP
-    #[arg(long, default_value_t = -1.5)]
+    /// True-peak ceiling (dBTP)
+    #[arg(long, default_value_t = -1.5, allow_hyphen_values = true)]
     pub true_peak: f64,
 
-    // --- Pacing & Cuts ---
-    /// Base playback speedup multiplier (default 1.20x for natural punchy delivery)
+    // --- Pacing & cuts ---
+    /// Base playback speed
     #[arg(long, default_value_t = 1.20)]
     pub speed: f64,
 
-    /// Target maximum duration in seconds (default 890 = 14m 50s LinkedIn limit).
-    /// If trimmed audio exceeds this, speedup auto-scales up to --max-auto-speed.
+    /// Speed up further, to at most --max-auto-speed, to fit this length (LinkedIn allows 15 min)
     #[arg(long, default_value_t = 890.0)]
     pub target_seconds: f64,
 
-    /// Soft cap for automatic speedup scaling when fitting --target-seconds
     #[arg(long, default_value_t = 1.25)]
     pub max_auto_speed: f64,
 
-    /// Target CFR frame rate when normalizing VFR recordings
-    #[arg(long, default_value_t = 30)]
-    pub fps: u32,
-
-    /// Disable filler/stutter/hesitation detection and cutting
+    /// Keep fillers, stutters and hesitations
     #[arg(long)]
     pub no_fillers: bool,
 
-    /// Disable silence trimming
+    /// Keep silences
     #[arg(long)]
     pub no_silence_trim: bool,
 
-    /// Minimum silence duration in seconds to trim
+    /// Shortest silence to trim (seconds)
     #[arg(long, default_value_t = 0.40)]
     pub min_silence: f64,
 
-    /// Seconds kept after speech ends before a silence cut
+    /// Breath kept after speech ends
     #[arg(long, default_value_t = 0.12)]
     pub pad_before: f64,
 
-    /// Seconds kept before next speech starts after a silence cut
+    /// Breath kept before speech resumes
     #[arg(long, default_value_t = 0.13)]
     pub pad_after: f64,
 
-    /// Merge gaps shorter than N frames
-    #[arg(long, default_value_t = 4)]
-    pub min_gap_frames: u64,
-
-    /// Cosine micro-fade duration in ms at cut boundaries
-    #[arg(long, default_value_t = 15.0)]
-    pub fade_ms: f64,
-
-    /// Analyze audio, detect cuts, print EditPlan, and exit without rendering video
+    /// Print the cut plan and stop
     #[arg(long)]
     pub dry_run: bool,
 
-    /// Save the computed EditPlan JSON to this path
+    /// Save the cut plan as JSON
     #[arg(long)]
     pub edit_plan: Option<PathBuf>,
 
-    /// Apply a previously generated (and optionally edited) EditPlan JSON instead of re-detecting cuts
+    /// Use a saved plan; edit `approved`, `start` or `end` of its candidates to change the cuts
     #[arg(long)]
     pub apply_edit_plan: Option<PathBuf>,
 
-    // --- Video Encoding ---
-    /// Video encoder selection
-    #[arg(long, value_enum, default_value_t = EncoderChoice::Auto)]
-    pub encoder: EncoderChoice,
+    // --- Captions ---
+    /// Which outputs get captions drawn into the picture
+    #[arg(long, value_enum, default_value_t = BurnCaptions::Vertical)]
+    pub burn: BurnCaptions,
 
-    /// Target video bitrate for VideoToolbox (e.g. 8000k; default matches source)
-    #[arg(long)]
-    pub bitrate: Option<String>,
-
-    /// Cap output short edge in pixels (downscale-only, aspect-preserved).
-    /// Default 1080 turns 4K landscape into 1920x1080 and 4K portrait into 1080x1920 while
-    /// keeping 1080p/4:5/iOS-sim captures untouched. Pass 0 to keep native resolution.
-    #[arg(long, default_value_t = 1080)]
-    pub max_res: u32,
-
-    // --- Captions & Translation ---
-    /// Skip captioning completely (emit trimmed/cleaned video only)
+    /// Skip transcription for captions altogether
     #[arg(long)]
     pub no_captions: bool,
 
-    /// Source spoken language ISO code (empty or "auto" to auto-detect)
+    /// Spoken language (e.g. pt, en) or "auto"
     #[arg(long, default_value = "auto")]
     pub lang: String,
 
-    /// Comma-separated output caption locales (e.g. "en-CA" or "pt-BR,en-CA").
-    /// Defaults to the detected/specified source language.
+    /// Caption languages, e.g. "pt-BR,en-CA" (default: the spoken language)
     #[arg(long, value_delimiter = ',')]
     pub langs: Vec<String>,
 
-    /// Caption layout preset
-    #[arg(long, value_enum, default_value_t = CaptionPreset::Auto)]
-    pub preset: CaptionPreset,
-
-    /// Override caption bottom vertical margin in pixels
-    #[arg(long)]
-    pub margin_v: Option<u32>,
-
-    /// Override caption horizontal margin in pixels
-    #[arg(long)]
-    pub margin_h: Option<u32>,
-
-    /// Caption font family name
     #[arg(long, default_value = "Avenir Next")]
     pub font: String,
 
-    /// Override caption font size in ASS units
+    /// Caption size in output pixels
     #[arg(long)]
     pub font_size: Option<u32>,
 
-    /// Override active-word highlight hex color (e.g. "#34D399")
+    /// Distance from the bottom edge in output pixels
     #[arg(long)]
-    pub highlight_hex: Option<String>,
+    pub margin_v: Option<u32>,
 
-    /// Max words per caption chunk
-    #[arg(long, default_value_t = 5)]
-    pub max_words: usize,
+    /// Colour of the word being spoken
+    #[arg(long, default_value = "#38BDF8")]
+    pub highlight_hex: String,
 
-    /// Max characters per caption chunk
-    #[arg(long, default_value_t = 34)]
-    pub max_chars: usize,
-
-    /// Write preview PNGs at 15%/50%/80% and exit before burning final video
-    #[arg(long)]
-    pub preview_only: bool,
-
-    /// Optional directory to save 3 caption preview PNGs
-    #[arg(long)]
-    pub preview_dir: Option<PathBuf>,
-
-    /// Emit SRT sidecar(s) only without burning video
-    #[arg(long)]
-    pub srt_only: bool,
-
-    // --- AI / Ollama Cloud ---
-    /// Ollama base URL (local proxy with signed-in :cloud models, or https://ollama.com)
+    // --- Models ---
+    /// Local Ollama (signed in for :cloud models) or https://ollama.com
     #[arg(
         long,
         env = "VIDPOLISH_OLLAMA_URL",
@@ -213,11 +157,10 @@ pub struct Cli {
     )]
     pub ollama_url: String,
 
-    /// Optional Ollama Cloud API key (used when targeting https://ollama.com)
-    #[arg(long, env = "OLLAMA_API_KEY")]
+    #[arg(long, env = "OLLAMA_API_KEY", hide_env_values = true)]
     pub ollama_api_key: Option<String>,
 
-    /// Primary Ollama Cloud model for editorial judging, vision layout, proofreading & translation
+    /// Model that reviews cuts, proofreads and translates
     #[arg(
         long,
         env = "VIDPOLISH_OLLAMA_MODEL",
@@ -225,7 +168,6 @@ pub struct Cli {
     )]
     pub ollama_model: String,
 
-    /// Secondary Ollama Cloud fallback model
     #[arg(
         long,
         env = "VIDPOLISH_OLLAMA_FALLBACK",
@@ -233,32 +175,19 @@ pub struct Cli {
     )]
     pub ollama_fallback: String,
 
-    /// Optional separate Ollama Cloud model for Vision layout analysis (defaults to --ollama-model)
-    #[arg(long)]
-    pub vision_model: Option<String>,
-
-    /// mlx-whisper HuggingFace model repo
     #[arg(long, default_value = "mlx-community/whisper-large-v3-turbo")]
     pub whisper_model: String,
 
-    /// Disable all Ollama Cloud LLM/Vision calls (100% deterministic local mode)
+    /// Never send the transcript to a language model; everything stays on this machine
     #[arg(long)]
     pub no_llm: bool,
 
-    /// Disable Ollama Cloud Vision layout detection (still uses LLM for cuts/proofread/translation)
-    #[arg(long)]
-    pub no_vision: bool,
-
-    /// Disable Ollama Cloud transcript proofreading pass
-    #[arg(long)]
-    pub no_proofread: bool,
-
-    // --- Verification & Reporting ---
-    /// Do not fail with non-zero exit if QA gate flags a warning
+    // --- Reporting ---
+    /// Exit successfully even if the quality checks fail
     #[arg(long)]
     pub allow_qa_warn: bool,
 
-    /// Print full pipeline QA summary as JSON to stdout
+    /// Print a JSON summary to stdout
     #[arg(long)]
     pub json_report: bool,
 }

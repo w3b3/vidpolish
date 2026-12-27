@@ -1,12 +1,11 @@
 use crate::core::captions::{
-    CaptionLayout, TranscriptDoc, TranscriptSegment, clamp_layout, project_word_timestamps,
+    TranscriptDoc, TranscriptSegment, project_word_timestamps, realign_words,
 };
 use crate::core::cuts::CutCandidate;
 use anyhow::{Context, Result, bail};
-use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
 #[derive(Debug, Clone)]
@@ -15,7 +14,6 @@ pub struct OllamaCloudClient {
     pub api_key: Option<String>,
     pub primary_model: String,
     pub fallback_model: String,
-    pub vision_model: String,
     http: reqwest::blocking::Client,
 }
 
@@ -33,18 +31,15 @@ impl OllamaCloudClient {
         api_key: Option<String>,
         primary_model: String,
         fallback_model: String,
-        vision_model: Option<String>,
     ) -> Result<Self> {
         let http = reqwest::blocking::Client::builder()
             .timeout(Duration::from_secs(120))
             .build()?;
-        let vision = vision_model.unwrap_or_else(|| primary_model.clone());
         Ok(Self {
             base_url: base_url.trim_end_matches('/').to_string(),
             api_key,
             primary_model,
             fallback_model,
-            vision_model: vision,
             http,
         })
     }
@@ -68,24 +63,8 @@ impl OllamaCloudClient {
         }
     }
 
-    fn post_chat(
-        &self,
-        model: &str,
-        system: &str,
-        user: &str,
-        images_b64: Option<Vec<String>>,
-    ) -> Result<String> {
+    fn post_chat(&self, model: &str, system: &str, user: &str) -> Result<String> {
         let eff_model = self.effective_model_name(model);
-        let mut user_msg = json!({
-            "role": "user",
-            "content": user
-        });
-        if let Some(imgs) = images_b64
-            && !imgs.is_empty()
-        {
-            user_msg["images"] = json!(imgs);
-        }
-
         let body = json!({
             "model": eff_model,
             "stream": false,
@@ -94,7 +73,7 @@ impl OllamaCloudClient {
             "options": { "temperature": 0.15 },
             "messages": [
                 { "role": "system", "content": system },
-                user_msg
+                { "role": "user", "content": user }
             ]
         });
 
@@ -123,25 +102,19 @@ impl OllamaCloudClient {
     }
 
     /// Execute a JSON chat call with automatic cloud-only fallback (primary -> fallback).
-    pub fn chat_json(
-        &self,
-        model_override: Option<&str>,
-        system: &str,
-        user: &str,
-        images_b64: Option<Vec<String>>,
-    ) -> Result<Value> {
-        let first = model_override.unwrap_or(&self.primary_model);
-        match self.post_chat(first, system, user, images_b64.clone()) {
+    pub fn chat_json(&self, system: &str, user: &str) -> Result<Value> {
+        let first = &self.primary_model;
+        match self.post_chat(first, system, user) {
             Ok(raw) => extract_json_value(&raw),
             Err(first_err) => {
-                if self.fallback_model.is_empty() || self.fallback_model == first {
+                if self.fallback_model.is_empty() || self.fallback_model == *first {
                     return Err(first_err);
                 }
                 eprintln!(
                     "    Ollama primary ({first}) failed ({first_err}); retrying via cloud fallback ({})...",
                     self.fallback_model
                 );
-                let raw = self.post_chat(&self.fallback_model, system, user, images_b64)?;
+                let raw = self.post_chat(&self.fallback_model, system, user)?;
                 extract_json_value(&raw)
             }
         }
@@ -178,6 +151,7 @@ impl OllamaCloudClient {
                     crate::core::cuts::CutKind::RepeatStutter => "repeat_stutter",
                     crate::core::cuts::CutKind::VoicedIsland => "voiced_gap_island",
                     crate::core::cuts::CutKind::Silence => "silence",
+                    crate::core::cuts::CutKind::FastForward => "fast_forward",
                     crate::core::cuts::CutKind::Manual => "manual",
                 },
                 start: (c.start * 100.0).round() / 100.0,
@@ -193,9 +167,10 @@ impl OllamaCloudClient {
             (lexical fillers like um/uh, consecutive repeated words/stutters, and untranscribed voiced \
             hesitations sitting inside inter-word gaps). Decide for each candidate whether to 'cut' or 'keep'. \
             Rules: \
+            0) The transcript may be Portuguese, English or another language. In Portuguese 'um', 'em', 'é' and 'né' are normally real words. \
             1) CUT true disfluencies: um, uh, erm, ah, eh, voiced inter-word hesitation islands (unless clearly a real word or laugh), \
                and accidental word stutters ('what [before what]', 'with [before with]', 'start [before started]'). \
-            2) KEEP intentional emphasis or grammatically needed words (e.g., 'like' in 'look like', enthusiastic 'I'm so, I'm so excited' if clearly emphatic). \
+            2) KEEP intentional emphasis or grammatically needed words (e.g., 'like' in 'look like', 'tipo' in 'um tipo de', enthusiastic 'I'm so, I'm so excited' if clearly emphatic). \
             3) Return ONLY valid JSON: {\"decisions\": [{\"id\": 0, \"action\": \"cut\"|\"keep\", \"reason\": \"short\"}]} covering every candidate id.";
 
         let user = format!(
@@ -204,7 +179,7 @@ impl OllamaCloudClient {
             serde_json::to_string_pretty(&views)?
         );
 
-        let val = self.chat_json(None, system, &user, None)?;
+        let val = self.chat_json(system, &user)?;
         let arr = val["decisions"]
             .as_array()
             .context("Ollama cut-judge response missing 'decisions' array")?;
@@ -217,71 +192,17 @@ impl OllamaCloudClient {
         Ok(decisions)
     }
 
-    /// Stage 5: Inspect 3 keyframes via Ollama Cloud Vision to choose safe caption placement & brand accent.
-    pub fn analyze_layout(
-        &self,
-        keyframe_paths: &[std::path::PathBuf],
-        width: u32,
-        height: u32,
-    ) -> Result<CaptionLayout> {
-        let mut imgs = Vec::with_capacity(keyframe_paths.len());
-        for p in keyframe_paths {
-            let bytes = std::fs::read(p)
-                .with_context(|| format!("Failed to read keyframe {}", p.display()))?;
-            imgs.push(base64::engine::general_purpose::STANDARD.encode(bytes));
-        }
-
-        let suggested_font_lo = ((height as f64 * 0.042).round() as u32).max(40);
-        let suggested_font_hi = ((height as f64 * 0.056).round() as u32).max(52);
-        let system = format!(
-            "You are an expert motion designer placing burned-in social video captions (ASS format, bottom-center Alignment=2). \
-            Given 3 keyframes from a video and its exact pixel resolution (PlayResX={width}, PlayResY={height}), choose: \
-            - layout_name: one of 'ios_simulator', 'linkedin_4x5', 'reels_9x16', 'landscape_16x9', 'custom' \
-            - margin_v: bottom margin in PlayResY pixels so 2-line captions NEVER overlap faces, chins, iOS bottom tab bars, simulator toolbars, or branded footers. \
-              IMPORTANT: If there is a clean dark/black letterbox strip at the very bottom below a simulator/device toolbar (at least ~6% of PlayResY tall), place captions cleanly inside that bottom black strip (margin_v ~ 24-36, font_size ~ 44-50 on ~1900p portrait) so ZERO app UI is covered! \
-              If there is a bottom branded footer banner (like a 135px LinkedIn frame footer), place captions clearly ABOVE the footer (~margin_v = footer_height + 55). \
-            - margin_h: horizontal safe margin in PlayResX pixels ({}-{}) \
-            - font_size: ASS font size in PlayResY pixels — scale proportionally to PlayResY! For this {width}x{height} video use roughly {suggested_font_lo}-{suggested_font_hi} (or slightly smaller ~44-50 if fitting inside a narrow bottom letterbox strip). \
-            - highlight_hex: 6-digit '#RRGGBB' active-word accent color matching the video's brand palette with high contrast against the dark outline/background (bright, legible hue like #34D399 emerald, #38BDF8 sky blue, #FBBF24 amber). \
-            - reason: one short sentence. \
-            Return ONLY valid JSON with keys: layout_name, margin_v, margin_h, font_size, highlight_hex, reason.",
-            ((width as f64 * 0.045).round() as u32).max(36),
-            ((width as f64 * 0.08).round() as u32).max(72),
-        );
-
-        let user = format!(
-            "Video resolution: PlayResX={width}, PlayResY={height}. Analyze these {} keyframes and return the optimal caption layout JSON.",
-            imgs.len()
-        );
-
-        let val = self.chat_json(Some(&self.vision_model), &system, &user, Some(imgs))?;
-        let raw_layout = CaptionLayout {
-            layout_name: val["layout_name"].as_str().unwrap_or("custom").to_string(),
-            margin_v: val["margin_v"].as_u64().unwrap_or(120) as u32,
-            margin_h: val["margin_h"].as_u64().unwrap_or(56) as u32,
-            font_size: val["font_size"].as_u64().unwrap_or(52) as u32,
-            highlight_hex: val["highlight_hex"]
-                .as_str()
-                .unwrap_or("#38BDF8")
-                .to_string(),
-            reason: val["reason"]
-                .as_str()
-                .unwrap_or("vision-selected safe zone")
-                .to_string(),
-        };
-        Ok(clamp_layout(raw_layout, width, height))
-    }
-
     /// Stage 4a: Proofread Whisper transcript — fix obvious ASR word errors & drop trailing hallucinations.
     pub fn proofread_transcript(&self, doc: &TranscriptDoc) -> Result<TranscriptDoc> {
         if doc.segments.is_empty() {
             return Ok(doc.clone());
         }
 
-        let seg_map: HashMap<String, String> = doc
+        // Ordered, so the model reads the speech in sequence.
+        let seg_map: BTreeMap<usize, &str> = doc
             .segments
             .iter()
-            .map(|s| (s.id.to_string(), s.text.clone()))
+            .map(|s| (s.id, s.text.as_str()))
             .collect();
 
         let system = "You are proofreading an automatic speech-to-text (Whisper) caption transcript. \
@@ -297,7 +218,7 @@ impl OllamaCloudClient {
             serde_json::to_string(&seg_map)?
         );
 
-        let val = self.chat_json(None, system, &user, None)?;
+        let val = self.chat_json(system, &user)?;
         let obj = val
             .as_object()
             .context("Proofread response was not a JSON object")?;
@@ -318,21 +239,7 @@ impl OllamaCloudClient {
             let words = if corrected == seg.text && !seg.words.is_empty() {
                 seg.words.clone()
             } else {
-                // If word count matches 1:1, keep Whisper's exact word timestamps and only swap text!
-                let new_tokens: Vec<&str> = corrected.split_whitespace().collect();
-                if new_tokens.len() == seg.words.len() && !seg.words.is_empty() {
-                    seg.words
-                        .iter()
-                        .zip(new_tokens.iter())
-                        .map(|(w, tok)| crate::core::cuts::WordToken {
-                            text: (*tok).to_string(),
-                            start: w.start,
-                            end: w.end,
-                        })
-                        .collect()
-                } else {
-                    project_word_timestamps(&corrected, seg.start, seg.end)
-                }
+                realign_words(&seg.words, &corrected, seg.start, seg.end)
             };
 
             out_segments.push(TranscriptSegment {
@@ -407,10 +314,8 @@ impl OllamaCloudClient {
         prev_context: &[String],
         system: &str,
     ) -> Result<HashMap<String, String>> {
-        let payload: HashMap<String, &str> = batch
-            .iter()
-            .map(|s| (s.id.to_string(), s.text.as_str()))
-            .collect();
+        let payload: BTreeMap<usize, &str> =
+            batch.iter().map(|s| (s.id, s.text.as_str())).collect();
         let ctx = if prev_context.is_empty() {
             String::new()
         } else {
@@ -427,7 +332,7 @@ impl OllamaCloudClient {
 
         let mut last_err = None;
         for _ in 0..2 {
-            match self.chat_json(None, system, &user, None) {
+            match self.chat_json(system, &user) {
                 Ok(val) => {
                     if let Some(obj) = val.as_object() {
                         let mut map = HashMap::new();
@@ -569,7 +474,6 @@ mod tests {
             None,
             "glm-5.3-flash:cloud".into(),
             "deepseek-v4.1-flash:cloud".into(),
-            None,
         )
         .unwrap();
 

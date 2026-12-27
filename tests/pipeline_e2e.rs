@@ -1,3 +1,4 @@
+use clap::Parser;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::Path;
@@ -6,7 +7,7 @@ use std::thread;
 use tempfile::TempDir;
 use vidpolish::adapters::ffmpeg::{measure_ebur128, probe_media};
 use vidpolish::adapters::whisper::{TranscribeMode, Transcriber};
-use vidpolish::cli::{CaptionPreset, Cli, DenoiseMode, EncoderChoice};
+use vidpolish::cli::Cli;
 use vidpolish::core::captions::{TranscriptDoc, TranscriptSegment};
 use vidpolish::core::cuts::WordToken;
 use vidpolish::core::pcm::{PcmAudio, write_wav};
@@ -117,6 +118,20 @@ impl Transcriber for FakeTranscriber {
         std::fs::write(out_json, serde_json::to_string_pretty(&doc)?)?;
         Ok(doc)
     }
+
+    fn speech_ranges(&self, _: &Path, _: &Path) -> anyhow::Result<Vec<(f64, f64)>> {
+        Ok(vec![(0.0, 5.0)])
+    }
+
+    fn transcribe_clips(
+        &self,
+        _media_path: &Path,
+        _out_json: &Path,
+        _lang: &str,
+        clips: &[Vec<(f64, f64)>],
+    ) -> anyhow::Result<Vec<String>> {
+        Ok(vec!["world what".into(); clips.len()])
+    }
 }
 
 fn spawn_mock_ollama() -> (String, thread::JoinHandle<()>) {
@@ -124,8 +139,8 @@ fn spawn_mock_ollama() -> (String, thread::JoinHandle<()>) {
     let addr = listener.local_addr().unwrap();
 
     let handle = thread::spawn(move || {
-        // Expect 3 calls: 1) judge_cuts, 2) proofread_transcript, 3) analyze_layout (Vision)
-        for _ in 0..3 {
+        // Expect 2 calls: judge_cuts, proofread_transcript
+        for _ in 0..2 {
             let (mut stream, _) = listener.accept().unwrap();
             let mut req_buf = Vec::new();
             let mut tmp = [0u8; 8192];
@@ -160,10 +175,9 @@ fn spawn_mock_ollama() -> (String, thread::JoinHandle<()>) {
             let body_str = String::from_utf8_lossy(&req_buf);
             let reply_json = if body_str.contains("dialogue editor") {
                 r#"{"message":{"content":"{\"decisions\":[{\"id\":0,\"action\":\"cut\",\"reason\":\"voiced filler\"},{\"id\":1,\"action\":\"cut\",\"reason\":\"duplicate word\"}]}"}}"#
-            } else if body_str.contains("proofreading") {
-                r#"{"message":{"content":"{\"0\":\"Hello world, welcome!\",\"1\":\"\"}"}}"#
             } else {
-                r##"{"message":{"content":"{\"layout_name\":\"custom\",\"margin_v\":48,\"margin_h\":40,\"font_size\":42,\"highlight_hex\":\"#34D399\",\"reason\":\"bottom safe zone\"}"}}"##
+                assert!(body_str.contains("proofreading"));
+                r#"{"message":{"content":"{\"0\":\"Hello world, welcome!\",\"1\":\"\"}"}}"#
             };
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -178,7 +192,7 @@ fn spawn_mock_ollama() -> (String, thread::JoinHandle<()>) {
 }
 
 #[test]
-fn end_to_end_pipeline_denoises_cuts_speeds_and_burns_captions() {
+fn one_recording_becomes_youtube_and_linkedin_videos() {
     let dir = TempDir::new().unwrap();
     let sr = 48_000u32;
 
@@ -230,7 +244,7 @@ fn end_to_end_pipeline_denoises_cuts_speeds_and_burns_captions() {
             "-f",
             "lavfi",
             "-i",
-            "color=c=#064E3B:s=540x960:r=30:d=5.0",
+            "color=c=white:s=1280x800:r=30:d=5.0",
             "-i",
         ])
         .arg(&wav_path)
@@ -254,87 +268,196 @@ fn end_to_end_pipeline_denoises_cuts_speeds_and_burns_captions() {
     let out_dir = dir.path().join("out");
     let plan_path = dir.path().join("edit_plan.json");
 
-    let cli = Cli {
-        input: input_mp4,
-        output: None,
-        out_dir: Some(out_dir.clone()),
-        work_dir: None,
-        keep_trimmed: true,
-        denoise: DenoiseMode::Auto,
-        lufs: -15.0,
-        true_peak: -1.5,
-        speed: 1.20,
-        target_seconds: 890.0,
-        max_auto_speed: 1.25,
-        fps: 30,
-        no_fillers: false,
-        no_silence_trim: false,
-        min_silence: 0.35,
-        pad_before: 0.10,
-        pad_after: 0.10,
-        min_gap_frames: 3,
-        fade_ms: 15.0,
-        dry_run: false,
-        edit_plan: Some(plan_path.clone()),
-        apply_edit_plan: None,
-        encoder: EncoderChoice::Libx264,
-        bitrate: None,
-        max_res: 1080,
-        no_captions: false,
-        lang: "en".into(),
-        langs: vec![],
-        preset: CaptionPreset::Auto,
-        margin_v: None,
-        margin_h: None,
-        font: "Avenir Next".into(),
-        font_size: None,
-        highlight_hex: None,
-        max_words: 5,
-        max_chars: 34,
-        preview_only: false,
-        preview_dir: None,
-        srt_only: false,
-        ollama_url: mock_url,
-        ollama_api_key: None,
-        ollama_model: "glm-5.3-flash:cloud".into(),
-        ollama_fallback: "deepseek-v4.1-flash:cloud".into(),
-        vision_model: None,
-        whisper_model: "mlx-community/whisper-large-v3-turbo".into(),
-        no_llm: false,
-        no_vision: false,
-        no_proofread: false,
-        allow_qa_warn: false,
-        json_report: false,
-    };
-
+    let cli = Cli::parse_from([
+        "vidpolish",
+        input_mp4.to_str().unwrap(),
+        "--out-dir",
+        out_dir.to_str().unwrap(),
+        "--edit-plan",
+        plan_path.to_str().unwrap(),
+        "--min-silence",
+        "0.35",
+        "--denoise",
+        "afftdn",
+        "--ollama-url",
+        &mock_url,
+    ]);
     pipeline::run_with_transcriber(cli, &FakeTranscriber).unwrap();
     server_handle.join().unwrap();
 
-    let out_cc = out_dir.join("sample_cc.mp4");
-    let out_srt = out_dir.join("sample_en.srt");
-    assert!(out_cc.exists(), "captioned MP4 missing");
-    assert!(out_srt.exists(), "SRT missing");
-    assert!(plan_path.exists(), "EditPlan JSON missing");
+    let srt = std::fs::read_to_string(out_dir.join("sample_en.srt")).unwrap();
+    assert!(srt.contains("welcome!"), "{srt}");
+    assert!(!srt.contains("Thank you"), "hallucination kept: {srt}");
 
-    // Verify proofread dropped hallucinated "Thank you." and fixed text
-    let srt_text = std::fs::read_to_string(&out_srt).unwrap();
-    assert!(srt_text.contains("welcome!"), "srt={srt_text}");
+    let youtube = out_dir.join("sample_youtube.mp4");
+    let linkedin = out_dir.join("sample_linkedin.mp4");
+    for (path, size) in [(&youtube, (1920, 1080)), (&linkedin, (1080, 1350))] {
+        let info = probe_media(path).unwrap();
+        assert_eq!((info.width, info.height), size);
+        assert!(info.video_duration < 3.6, "dur={}", info.video_duration);
+        assert!((info.video_duration - info.audio_duration.unwrap()).abs() < 0.05);
+        assert!(!info.is_vfr());
+        let loud = measure_ebur128(path).unwrap();
+        assert!((loud.integrated_lufs + 14.0).abs() <= 1.0, "{loud:?}");
+        assert!(loud.true_peak_dbfs <= -0.8, "{loud:?}");
+    }
+
+    // Captions live in the band under the recording, never on top of it.
+    let lk = gray_frame(&linkedin, 1.0, 1080, 1350);
+    let bright = |rows: std::ops::Range<usize>| {
+        lk[rows.start * 1080..rows.end * 1080]
+            .iter()
+            .filter(|p| **p > 150)
+            .count()
+    };
+    assert!(bright(1090..1340) > 500, "no caption in the band");
+    let mid = &lk[(550 * 1080 + 60)..(550 * 1080 + 1020)];
+    assert!(mid.iter().all(|p| *p > 225), "recording is covered");
+}
+
+fn gray_frame(video: &Path, at: f64, w: usize, h: usize) -> Vec<u8> {
+    let out = Command::new("ffmpeg")
+        .args(["-v", "error", "-ss", &at.to_string(), "-i"])
+        .arg(video)
+        .args(["-frames:v", "1", "-pix_fmt", "gray", "-f", "rawvideo", "-"])
+        .output()
+        .unwrap();
+    assert_eq!(out.stdout.len(), w * h);
+    out.stdout
+}
+
+#[test]
+fn silent_screen_recording_drops_idle_time_and_shows_the_right_frames() {
+    let dir = TempDir::new().unwrap();
+    let input = dir.path().join("demo.mp4");
+    // No audio. A corner blinks during 0-2s and 8-10s; in between the screen is frozen except
+    // that it turns bright at 5s, so a wrong time mapping is visible.
+    let ok = Command::new("ffmpeg")
+        .args(["-y", "-v", "error", "-f", "lavfi", "-i"])
+        .arg("color=black:s=640x400:r=30:d=10,format=gray,geq=lum='if(lt(X,80)*lt(Y,80)*(lt(T,2)+gte(T,8)),200*mod(floor(N/3),2),if(lt(T,5),80,200))'")
+        .args(["-c:v", "libx264", "-pix_fmt", "yuv420p"])
+        .arg(&input)
+        .status()
+        .unwrap();
+    assert!(ok.success());
+
+    let cli = Cli::parse_from([
+        "vidpolish",
+        input.to_str().unwrap(),
+        "--formats",
+        "youtube",
+        "--speed",
+        "1",
+        "--no-llm",
+    ]);
+    pipeline::run_with_transcriber(cli, &FakeTranscriber).unwrap();
+
+    let out = dir.path().join("demo_youtube.mp4");
+    let info = probe_media(&out).unwrap();
+    assert!(info.audio_duration.is_none());
     assert!(
-        !srt_text.contains("Thank you"),
-        "hallucination not stripped: {srt_text}"
+        (4.3..6.0).contains(&info.video_duration),
+        "dur={}",
+        info.video_duration
+    );
+    let center = |t: f64| gray_frame(&out, t, 1920, 1080)[540 * 1920 + 960];
+    assert!(center(1.0) < 110, "start: {}", center(1.0));
+    let end = center(info.video_duration - 0.5);
+    assert!(end > 190, "end: {end}");
+}
+
+/// A flash and a beep happen together at 1.0, 3.5 and 6.5 s. After a cut, a fast-forward and a
+/// speedup they must still happen together, at the times the plan predicts.
+#[test]
+fn picture_and_sound_stay_in_sync_across_cuts_and_fast_forward() {
+    let dir = TempDir::new().unwrap();
+    let input = dir.path().join("sync.mov");
+    let on = "between(mod(t,100),1,1.2)+between(t,3.5,3.7)+between(t,6.5,6.7)";
+    let ok = Command::new("ffmpeg")
+        .args(["-y", "-v", "error", "-f", "lavfi", "-i"])
+        .arg(format!(
+            "color=black:s=640x360:r=30:d=8,drawbox=color=white:t=fill:enable='{on}'"
+        ))
+        .args(["-f", "lavfi", "-i"])
+        .arg(format!("aevalsrc='0.4*sin(2*PI*880*t)*({on})':s=48000:d=8"))
+        .args(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac"])
+        .arg(&input)
+        .status()
+        .unwrap();
+    assert!(ok.success());
+
+    let plan = dir.path().join("plan.json");
+    let cut = |kind: &str, start: f64, end: f64| {
+        serde_json::json!({"id": 0, "kind": kind, "start": start, "end": end, "token": "",
+            "context_before": "", "context_after": "", "approved": true, "reason": ""})
+    };
+    // 1.5-2.5 removed; 4.0-6.1 plays at 2x.
+    std::fs::write(
+        &plan,
+        serde_json::json!({
+            "fps": 30, "source_duration": 8.0,
+            "pacing": {"speed": 1.2, "target_seconds": 0.0, "max_auto_speed": 1.25, "min_gap_frames": 4},
+            "candidates": [cut("silence", 1.5, 2.5), cut("fast_forward", 4.0, 6.1)]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let cli = Cli::parse_from([
+        "vidpolish",
+        input.to_str().unwrap(),
+        "--formats",
+        "youtube",
+        "--denoise",
+        "off",
+        "--no-captions",
+        "--no-llm",
+        "--apply-edit-plan",
+        plan.to_str().unwrap(),
+    ]);
+    pipeline::run_with_transcriber(cli, &FakeTranscriber).unwrap();
+    let out = dir.path().join("sync_youtube.mp4");
+
+    let onsets = |levels: Vec<bool>, step: f64| -> Vec<f64> {
+        (1..levels.len())
+            .filter(|&i| levels[i] && !levels[i - 1])
+            .map(|i| i as f64 * step)
+            .collect()
+    };
+    let raw = |args: &[&str]| {
+        Command::new("ffmpeg")
+            .args(["-v", "error", "-i"])
+            .arg(&out)
+            .args(args)
+            .arg("-")
+            .output()
+            .unwrap()
+            .stdout
+    };
+    let video = raw(&["-vf", "scale=1:1:flags=area,format=gray", "-f", "rawvideo"]);
+    let flashes = onsets(video.iter().map(|p| *p > 128).collect(), 1.0 / 30.0);
+    let audio = raw(&["-ac", "1", "-ar", "48000", "-f", "s16le"]);
+    let beeps = onsets(
+        audio
+            .chunks_exact(480)
+            .map(|w| {
+                w.chunks_exact(2)
+                    .any(|s| i16::from_le_bytes([s[0], s[1]]).unsigned_abs() > 3000)
+            })
+            .collect(),
+        0.005,
     );
 
-    // Verify output video is shorter than 5.0s, CFR, A/V synced, and loudness normalized
-    let info = probe_media(&out_cc).unwrap();
-    assert!(info.video_duration < 3.6, "dur={}", info.video_duration);
-    assert!((info.video_duration - info.audio_duration).abs() < 0.05);
-    assert!(!info.is_vfr());
-
-    let loud = measure_ebur128(&out_cc).unwrap();
-    assert!(
-        (loud.integrated_lufs - -15.0).abs() <= 1.8,
-        "lufs={}",
-        loud.integrated_lufs
-    );
-    assert!(loud.true_peak_dbfs <= -0.8, "peak={}", loud.true_peak_dbfs);
+    let expected = [1.0 / 1.2, 2.5 / 1.2, (3.0 + 2.1 / 2.0 + 0.4) / 1.2];
+    assert_eq!(flashes.len(), 3, "{flashes:?}");
+    assert_eq!(beeps.len(), 3, "{beeps:?}");
+    for i in 0..3 {
+        assert!(
+            (flashes[i] - expected[i]).abs() < 0.04,
+            "{flashes:?} {expected:?}"
+        );
+        assert!(
+            (beeps[i] - flashes[i]).abs() < 0.045,
+            "{beeps:?} {flashes:?}"
+        );
+    }
 }

@@ -1,4 +1,10 @@
+pub mod activity;
+pub mod camera;
 pub mod captions;
+pub mod compose;
 pub mod cuts;
 pub mod filtergraph;
+pub mod hdr;
+pub mod layout;
 pub mod pcm;
+pub mod timeline;

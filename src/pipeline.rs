@@ -1,47 +1,41 @@
-use crate::adapters::ffmpeg::{
-    self, burn_ass, clean_audio_two_pass, extract_keyframes_png, extract_raw_wav,
-    finalize_cut_audio, normalize_cfr, probe_media, render_preview_frame, render_trimmed_video,
-    resolve_encoder,
-};
+use crate::adapters::ffmpeg::{MediaInfo, change_tempo, normalize_loudness, probe_media};
 use crate::adapters::ollama::OllamaCloudClient;
+use crate::adapters::render::{RenderJob, Target, analyze_activity, render};
+use crate::adapters::voice::{clean_voice, extract_voice};
 use crate::adapters::whisper::{MlxWhisperTranscriber, TranscribeMode, Transcriber};
-use crate::cli::{CaptionPreset, Cli};
+use crate::cli::{BurnCaptions, Cli, DenoiseMode};
+use crate::core::activity::ActivityTrack;
+use crate::core::camera::Camera;
 use crate::core::captions::{
-    CaptionLayout, TranscriptDoc, build_ass, build_srt, extract_words, hex_to_ass_bgr,
-    preset_layout,
+    TranscriptDoc, build_ass, build_srt, chunk_for_srt, chunk_words, extract_words, filter_words,
+    hex_to_ass_bgr,
 };
-use crate::core::cuts::{CutCandidate, EditPlan, build_filler_candidates, finalize_edit_plan};
+use crate::core::cuts::{
+    CutCandidate, CutKind, EditPlan, Pacing, build_filler_candidates, is_filler_sound, lost_words,
+    silence_candidates,
+};
+use crate::core::layout::{Format, layout_for};
 use crate::core::pcm::{
-    AudioProfile, cut_audio_with_fades, detect_silences_pcm, detect_voiced_islands, read_wav,
-    write_wav,
+    PcmAudio, cut_audio_with_fades, detect_silences_pcm, detect_voiced_islands,
+    measure_audio_profile, write_wav,
 };
-use crate::verify::{QaResult, verify_output};
+use crate::verify::{Expected, QaResult, verify_output};
 use anyhow::{Context, Result, bail};
 use num_rational::Ratio;
 use serde::Serialize;
-use std::collections::HashMap;
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
-#[derive(Debug, Serialize)]
-pub struct PipelineReport {
-    pub input: PathBuf,
-    pub source_duration: f64,
-    pub vfr_normalized: bool,
-    pub audio_before: AudioProfile,
-    pub audio_after: AudioProfile,
-    pub edit_plan: EditPlan,
-    pub layout: Option<CaptionLayout>,
-    pub trimmed_output: Option<PathBuf>,
-    pub captioned_outputs: Vec<CaptionedArtifact>,
-    pub qa_results: Vec<QaResult>,
-}
+const FADE_MS: f64 = 15.0;
+const MIN_GAP_FRAMES: u64 = 4;
 
 #[derive(Debug, Serialize)]
-pub struct CaptionedArtifact {
-    pub language: String,
-    pub video: Option<PathBuf>,
-    pub srt: PathBuf,
+pub struct Report {
+    pub input: PathBuf,
+    pub edit_plan: EditPlan,
+    pub videos: Vec<QaResult>,
+    pub subtitles: Vec<PathBuf>,
 }
 
 fn sanitize_stem(path: &Path) -> String {
@@ -50,17 +44,12 @@ fn sanitize_stem(path: &Path) -> String {
         .unwrap_or_else(|| "video".to_string())
 }
 
-fn same_language(a: &str, b: &str) -> bool {
-    let na = a.trim().to_ascii_lowercase().replace('_', "-");
-    let nb = b.trim().to_ascii_lowercase().replace('_', "-");
-    if na == nb {
-        return true;
-    }
-    // If target specifies an explicit regional variant like en-ca and source is just "en",
-    // treat base match as same language unless caller explicitly differs (e.g. pt -> en-ca).
-    let ba = na.split('-').next().unwrap_or("");
-    let bb = nb.split('-').next().unwrap_or("");
-    !ba.is_empty() && ba == bb && !nb.contains('-')
+/// `true` when captions in `target` need no translation from `source`. An explicit region
+/// ("en-CA" from "en") still counts as a different language so its spelling is applied.
+fn same_language(source: &str, target: &str) -> bool {
+    let norm = |s: &str| s.trim().to_ascii_lowercase().replace('_', "-");
+    let (s, t) = (norm(source), norm(target));
+    s == t || (!t.contains('-') && s.split('-').next() == Some(t.as_str()))
 }
 
 pub fn run(cli: Cli) -> Result<()> {
@@ -78,553 +67,567 @@ pub fn run_with_transcriber(cli: Cli, transcriber: &dyn Transcriber) -> Result<(
             std::fs::create_dir_all(d)?;
             d.canonicalize()?
         }
-        None => input
-            .parent()
-            .context("Input file has no parent directory")?
-            .to_path_buf(),
+        None => input.parent().context("Input has no folder")?.to_path_buf(),
     };
     let stem = sanitize_stem(&input);
-    let encoder = resolve_encoder(cli.encoder);
+    let highlight = hex_to_ass_bgr(&cli.highlight_hex, "00")?;
 
-    // Stage directory: persistent --work-dir or auto-cleaned TempDir
-    let _temp_guard: Option<TempDir>;
-    let work_dir: PathBuf = if let Some(wd) = &cli.work_dir {
-        std::fs::create_dir_all(wd)?;
-        _temp_guard = None;
-        wd.canonicalize()?
-    } else {
-        let td = TempDir::with_prefix("vidpolish_")?;
-        let p = td.path().to_path_buf();
-        _temp_guard = Some(td);
-        p
+    let temp;
+    let work_dir: PathBuf = match &cli.work_dir {
+        Some(d) => {
+            std::fs::create_dir_all(d)?;
+            d.canonicalize()?
+        }
+        None => {
+            temp = TempDir::with_prefix("vidpolish_")?;
+            temp.path().to_path_buf()
+        }
     };
-
-    let ollama = if !cli.no_llm {
+    let llm = if cli.no_llm {
+        None
+    } else {
         Some(OllamaCloudClient::new(
             cli.ollama_url.clone(),
             cli.ollama_api_key.clone(),
             cli.ollama_model.clone(),
             cli.ollama_fallback.clone(),
-            cli.vision_model.clone(),
         )?)
-    } else {
-        None
+    };
+    let stage = Stage {
+        cli: &cli,
+        work_dir: &work_dir,
+        llm: llm.as_ref(),
+        transcriber,
     };
 
-    // =========================================================================
-    // Stage 0: Probe & VFR -> CFR normalization
-    // =========================================================================
-    eprintln!("[1/7] Probing {}...", input.display());
-    let src_info = probe_media(&input)?;
-    let (cfr_video, work_info, vfr_normalized) = if src_info.is_vfr() {
-        let cfr_path = work_dir.join("src_cfr.mp4");
-        if !cfr_path.exists() {
-            eprintln!(
-                "      VFR detected (r={:.2} fps, avg={:.2} fps) -> normalizing to CFR {} fps...",
-                src_info.fps_f64(),
-                src_info.avg_fps_f64(),
-                cli.fps
-            );
-            normalize_cfr(
-                &input,
-                &cfr_path,
-                cli.fps,
-                &src_info,
-                encoder,
-                cli.bitrate.as_deref(),
-                cli.max_res,
-            )?;
-        }
-        let info = probe_media(&cfr_path)?;
-        (cfr_path, info, true)
-    } else {
-        (input.clone(), src_info.clone(), false)
-    };
-
-    // =========================================================================
-    // Stage 1: Adaptive Audio Cleanup & 2-Pass Loudnorm
-    // =========================================================================
-    eprintln!(
-        "[2/7] Audio profiling, denoise ({:?}) & 2-pass loudnorm ({:.1} LUFS)...",
-        cli.denoise, cli.lufs
-    );
-    let raw_wav = work_dir.join("raw_audio.wav");
-    if !raw_wav.exists() {
-        extract_raw_wav(
-            &cfr_video,
-            &raw_wav,
-            work_info.sample_rate,
-            work_info.channels,
-        )?;
-    }
-    let clean_wav = work_dir.join("clean_audio.wav");
-    let (audio_before, audio_after) = if clean_wav.exists() {
-        let b = crate::core::pcm::measure_audio_profile(&read_wav(&raw_wav)?);
-        let a = crate::core::pcm::measure_audio_profile(&read_wav(&clean_wav)?);
-        (b, a)
-    } else {
-        clean_audio_two_pass(
-            &raw_wav,
-            &work_dir,
-            &clean_wav,
-            cli.denoise,
-            cli.lufs,
-            cli.true_peak,
-            work_info.sample_rate,
-            work_info.channels,
-        )?
-    };
-    eprintln!(
-        "      Floor: {:.1} -> {:.1} dB | Speech: {:.1} -> {:.1} dB | SNR: {:.1} -> {:.1} dB",
-        audio_before.noise_floor_db,
-        audio_after.noise_floor_db,
-        audio_before.speech_level_db,
-        audio_after.speech_level_db,
-        audio_before.snr_db,
-        audio_after.snr_db
-    );
-
-    let clean_pcm = read_wav(&clean_wav)?;
-
-    // =========================================================================
-    // Stage 2: Hybrid Silence + Filler/Stutter Detection + Ollama Cloud Judge
-    // =========================================================================
-    eprintln!("[3/7] Building cut plan (silences + fillers + voiced inter-word islands)...");
-    let edit_plan: EditPlan = if let Some(plan_path) = &cli.apply_edit_plan {
-        let raw = std::fs::read_to_string(plan_path)
-            .with_context(|| format!("Failed to read edit plan {}", plan_path.display()))?;
-        serde_json::from_str(&raw)?
-    } else {
-        let silences = if cli.no_silence_trim {
-            Vec::new()
-        } else {
-            let sil_thresh = (audio_after.noise_floor_db + 8.0).clamp(-42.0, -32.0);
-            detect_silences_pcm(&clean_pcm, sil_thresh, cli.min_silence)
+    eprintln!("[1/5] Reading {}", input.display());
+    let info = probe_media(&input)?;
+    // Decoding picture and sound are independent, so overlap them.
+    let (track, voice) = std::thread::scope(|s| {
+        let track = s.spawn(|| analyze_activity(&input, &info));
+        let voice = match info.audio_duration {
+            Some(_) => extract_voice(&input),
+            None => Ok(None),
         };
+        (track.join().expect("analysis thread panicked"), voice)
+    });
+    let (track, voice) = (track?, voice?);
 
-        let mut filler_candidates: Vec<CutCandidate> = Vec::new();
+    let mut speech = Vec::new();
+    if let Some(v) = &voice {
+        let wav = work_dir.join("voice_raw.wav");
+        write_wav(&wav, v)?;
+        speech = stage.speech_ranges(&wav, v.duration_sec());
+    }
+    let has_speech = speech.iter().map(|(a, b)| b - a).sum::<f64>() >= 1.0;
+    // Boosting pure noise to speech level helps nobody, so it is dropped unless asked to stay.
+    let voice = voice.filter(|_| has_speech || cli.denoise == DenoiseMode::Off);
 
-        if !cli.no_fillers {
-            let probe_json = work_dir.join("probe_verbatim.json");
-            let probe_doc = transcriber.transcribe(
-                &clean_wav,
-                &probe_json,
-                Some(&cli.lang),
-                TranscribeMode::VerbatimProbe,
-            )?;
-            let probe_transcript_text = probe_doc.text.clone();
-            let words = extract_words(&probe_doc);
-            let word_spans: Vec<(f64, f64)> = words.iter().map(|w| (w.start, w.end)).collect();
-            let islands = detect_voiced_islands(&clean_pcm, &word_spans, audio_after);
-            filler_candidates = build_filler_candidates(&words, &islands, Some(&clean_pcm));
+    let voice = match voice {
+        Some(v) => {
+            let before = measure_audio_profile(&v);
+            let (clean, denoiser) =
+                clean_voice(&v, &work_dir, cli.denoise, cli.lufs, cli.true_peak)?;
+            let after = measure_audio_profile(&clean);
             eprintln!(
-                "      Detected {} silence(s), {} filler/stutter/island candidate(s)",
-                silences.len(),
-                filler_candidates.len()
+                "[2/5] Voice cleaned with {denoiser}: background {:.0} -> {:.0} dB, speech {:.0} -> {:.0} dB",
+                before.noise_floor_db,
+                after.noise_floor_db,
+                before.speech_level_db,
+                after.speech_level_db
             );
-
-            if !filler_candidates.is_empty()
-                && let Some(client) = &ollama
-            {
-                match client.judge_cuts(&probe_transcript_text, &filler_candidates) {
-                    Ok(decisions) => {
-                        let by_id: HashMap<usize, (&str, &str)> = decisions
-                            .iter()
-                            .map(|d| (d.id, (d.action.as_str(), d.reason.as_str())))
-                            .collect();
-                        for c in &mut filler_candidates {
-                            if let Some((action, reason)) = by_id.get(&c.id) {
-                                c.approved = action.eq_ignore_ascii_case("cut");
-                                if !reason.is_empty() {
-                                    c.reason = (*reason).to_string();
-                                }
-                            }
-                        }
-                        let kept = filler_candidates.iter().filter(|c| !c.approved).count();
-                        let cut = filler_candidates.iter().filter(|c| c.approved).count();
-                        eprintln!("      Ollama Cloud editorial judge: {cut} CUT, {kept} KEEP");
-                    }
-                    Err(e) => {
-                        eprintln!(
-                            "      WARN: Ollama Cloud cut judge failed ({e}); keeping deterministic cut decisions"
-                        );
-                    }
-                }
-            }
+            Some(clean)
         }
-
-        finalize_edit_plan(
-            &silences,
-            filler_candidates,
-            work_info.total_frames,
-            work_info.fps(),
-            work_info.video_duration,
-            cli.pad_before,
-            cli.pad_after,
-            cli.min_gap_frames,
-            cli.speed,
-            cli.target_seconds,
-            cli.max_auto_speed,
-        )
+        None => {
+            eprintln!(
+                "[2/5] Nobody speaks in this recording: trimming still-screen time instead, no audio"
+            );
+            None
+        }
     };
 
-    if let Some(save_path) = &cli.edit_plan {
-        std::fs::write(save_path, serde_json::to_string_pretty(&edit_plan)?)?;
-        eprintln!("      Saved EditPlan -> {}", save_path.display());
+    let mut plan = match &cli.apply_edit_plan {
+        Some(p) => {
+            let raw = std::fs::read_to_string(p)
+                .with_context(|| format!("Failed to read edit plan {}", p.display()))?;
+            let mut plan: EditPlan = serde_json::from_str(&raw)?;
+            plan.rebuild();
+            plan
+        }
+        None => stage.plan_cuts(
+            voice.as_ref().filter(|_| has_speech),
+            &speech,
+            &track,
+            &info,
+        )?,
+    };
+    if let Some(p) = &cli.edit_plan {
+        std::fs::write(p, serde_json::to_string_pretty(&plan)?)?;
+        eprintln!("      Saved cut plan to {}", p.display());
     }
-
-    eprintln!(
-        "      Plan: {:.2}s -> cut {:.2}s across {} edit(s) -> {:.2}x -> projected {:.2}s",
-        edit_plan.source_duration,
-        edit_plan.removed_seconds,
-        edit_plan.merged_cut_frames.len(),
-        edit_plan.speed,
-        edit_plan.projected_duration
-    );
-    for c in &edit_plan.candidates {
-        let tag = if c.approved { "CUT " } else { "KEEP" };
-        eprintln!(
-            "        [{tag}] {:6.2}s -> {:6.2}s ({:?}) {} — {}",
-            c.start, c.end, c.kind, c.token, c.reason
-        );
-    }
-
+    print_plan(&plan);
     if cli.dry_run {
         if cli.json_report {
-            println!("{}", serde_json::to_string_pretty(&edit_plan)?);
+            println!("{}", serde_json::to_string_pretty(&plan)?);
         }
         return Ok(());
     }
-
-    // =========================================================================
-    // Stage 3: Frame-Locked PCM Cut + Post-Cut Loudnorm + Balanced Select Encode
-    // =========================================================================
-    eprintln!(
-        "[4/7] Cutting audio (15ms cosine fades), finalizing {:.1} LUFS loudnorm & encoding via {encoder}...",
-        cli.lufs
-    );
-    let fps = Ratio::new(edit_plan.fps_num, edit_plan.fps_den.max(1));
-    let cut_pcm = cut_audio_with_fades(&clean_pcm, &edit_plan.keep_frames, fps, cli.fade_ms);
-    let cut_wav = work_dir.join("cut_audio.wav");
-    write_wav(&cut_wav, &cut_pcm)?;
-
-    let final_audio_wav = work_dir.join("final_audio.wav");
-    finalize_cut_audio(
-        &cut_wav,
-        &work_dir,
-        &final_audio_wav,
-        edit_plan.speed,
-        cli.denoise,
-        cli.lufs,
-        cli.true_peak,
-        work_info.sample_rate,
-        work_info.channels,
-    )?;
-
-    let trimmed_path = if cli.keep_trimmed || cli.no_captions {
-        out_dir.join(format!("{stem}_trimmed.mp4"))
-    } else {
-        work_dir.join(format!("{stem}_trimmed.mp4"))
-    };
-
-    render_trimmed_video(
-        &cfr_video,
-        &final_audio_wav,
-        &trimmed_path,
-        &work_dir,
-        &edit_plan.keep_frames,
-        &work_info,
-        edit_plan.speed,
-        encoder,
-        cli.bitrate.as_deref(),
-        cli.max_res,
-    )?;
-    let trimmed_info = probe_media(&trimmed_path)?;
-
-    if cli.no_captions {
-        eprintln!("[7/7] Running QA verification gate...");
-        let qa = verify_output(&trimmed_path, None, cli.denoise, cli.lufs)?;
-        print_qa_summary(std::slice::from_ref(&qa));
-        if cli.json_report {
-            let report = PipelineReport {
-                input,
-                source_duration: src_info.video_duration,
-                vfr_normalized,
-                audio_before,
-                audio_after,
-                edit_plan,
-                layout: None,
-                trimmed_output: Some(trimmed_path),
-                captioned_outputs: vec![],
-                qa_results: vec![qa.clone()],
-            };
-            println!("{}", serde_json::to_string_pretty(&report)?);
-        }
-        if !qa.passed && !cli.allow_qa_warn {
-            bail!("QA gate failed: {}", qa.warnings.join("; "));
-        }
-        return Ok(());
+    if let Some(limit) = cli.preview {
+        truncate_plan(&mut plan, limit);
     }
 
-    // =========================================================================
-    // Stage 4: Final Clean ASR + Ollama Cloud Proofread & Optional Translation
-    // =========================================================================
-    eprintln!("[5/7] Transcribing final cut & running Ollama Cloud proofread/translation...");
-    let final_asr_json = work_dir.join("final_asr.json");
-    let raw_doc = transcriber.transcribe(
-        &trimmed_path,
-        &final_asr_json,
-        Some(&cli.lang),
-        TranscribeMode::CleanCaption,
-    )?;
-
-    let source_lang = if !cli.lang.is_empty() && !cli.lang.eq_ignore_ascii_case("auto") {
-        cli.lang.clone()
-    } else {
-        raw_doc.language.clone()
+    let timeline = plan.timeline();
+    let audio = match &voice {
+        Some(v) => Some(stage.final_audio(v, &plan)?),
+        None => None,
     };
 
-    let base_doc: TranscriptDoc = if !cli.no_proofread
-        && let Some(client) = &ollama
+    let mut captions: Vec<(String, TranscriptDoc)> = Vec::new();
+    if let Some(a) = &audio
+        && has_speech
+        && !cli.no_captions
     {
-        match client.proofread_transcript(&raw_doc) {
-            Ok(clean) => {
-                eprintln!(
-                    "      Ollama Cloud proofread complete ({} -> {} segments)",
-                    raw_doc.segments.len(),
-                    clean.segments.len()
-                );
-                clean
-            }
-            Err(e) => {
-                eprintln!("      WARN: Ollama Cloud proofread failed ({e}); using raw ASR");
-                raw_doc
-            }
-        }
-    } else {
-        raw_doc
-    };
+        eprintln!("[4/5] Transcribing the final cut");
+        captions = stage.captions(a)?;
+    }
+    let mut subtitles = Vec::new();
+    for (lang, doc) in &captions {
+        let srt = out_dir.join(format!("{stem}_{lang}.srt"));
+        std::fs::write(&srt, build_srt(&chunk_for_srt(&extract_words(doc))))?;
+        subtitles.push(srt);
+    }
 
-    let target_langs: Vec<String> = if cli.langs.is_empty() {
-        vec![source_lang.clone()]
-    } else {
-        cli.langs
-            .iter()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect()
-    };
-
-    let mut lang_docs: Vec<(String, TranscriptDoc)> = Vec::new();
-    for target in &target_langs {
-        if same_language(&source_lang, target) {
-            let mut d = base_doc.clone();
-            d.language = target.clone();
-            lang_docs.push((target.clone(), d));
+    let mut targets = Vec::new();
+    for format in &cli.formats {
+        let mut layout = layout_for(*format, info.width, info.height);
+        layout.caption_size = cli.font_size.unwrap_or(layout.caption_size);
+        layout.caption_margin_v = cli.margin_v.unwrap_or(layout.caption_margin_v);
+        let view = (layout.view.w, layout.view.h);
+        let camera = if layout.follow && !cli.no_follow {
+            Camera::follow(&track, &timeline, (info.width, info.height), view)
         } else {
-            let client = ollama.as_ref().context(
-                "Translation to a different language requires Ollama Cloud (remove --no-llm)",
-            )?;
-            eprintln!("      Translating captions ({source_lang} -> {target}) via Ollama Cloud...");
-            let tr = client.translate_transcript(&base_doc, &source_lang, target, 15)?;
-            lang_docs.push((target.clone(), tr));
-        }
-    }
-
-    // =========================================================================
-    // Stage 5: Caption Layout (Ollama Cloud Vision or Preset + CLI Overrides)
-    // =========================================================================
-    let mut layout = preset_layout(cli.preset, trimmed_info.width, trimmed_info.height);
-    if cli.preset == CaptionPreset::Auto
-        && !cli.no_vision
-        && let Some(client) = &ollama
-    {
-        eprintln!(
-            "[6/7] Analyzing 3 keyframes with Ollama Cloud Vision for safe zone & brand accent..."
-        );
-        match extract_keyframes_png(&trimmed_path, trimmed_info.video_duration, &work_dir)
-            .and_then(|kfs| client.analyze_layout(&kfs, trimmed_info.width, trimmed_info.height))
-        {
-            Ok(v_layout) => {
-                eprintln!(
-                    "      Vision picked layout='{}', margin_v={}, font_size={}, accent={} ({})",
-                    v_layout.layout_name,
-                    v_layout.margin_v,
-                    v_layout.font_size,
-                    v_layout.highlight_hex,
-                    v_layout.reason
-                );
-                layout = v_layout;
-            }
-            Err(e) => {
-                eprintln!(
-                    "      WARN: Ollama Cloud Vision failed ({e}); using fallback preset '{}'",
-                    layout.layout_name
-                );
-            }
-        }
-    } else {
-        eprintln!(
-            "[6/7] Using caption layout '{}' (margin_v={}, font_size={}, accent={})",
-            layout.layout_name, layout.margin_v, layout.font_size, layout.highlight_hex
-        );
-    }
-
-    // Explicit CLI overrides always win
-    if let Some(mv) = cli.margin_v {
-        layout.margin_v = mv;
-    }
-    if let Some(mh) = cli.margin_h {
-        layout.margin_h = mh;
-    }
-    if let Some(fs) = cli.font_size {
-        layout.font_size = fs;
-    }
-    if let Some(hx) = &cli.highlight_hex {
-        layout.highlight_hex = hx.clone();
-    }
-
-    let highlight_bgr = hex_to_ass_bgr(&layout.highlight_hex, "00")?;
-
-    // =========================================================================
-    // Stage 6: Generate ASS/SRT, Previews & Burn Final Video(s)
-    // =========================================================================
-    let multi_lang = lang_docs.len() > 1;
-    let mut captioned_outputs = Vec::new();
-    let mut qa_results = Vec::new();
-
-    for (lang_tag, doc) in &lang_docs {
-        let words = extract_words(doc);
-        let chunks = crate::core::captions::chunk_words(&words, cli.max_words, cli.max_chars, 0.40);
-        let ass_text = build_ass(
-            &chunks,
-            trimmed_info.width,
-            trimmed_info.height,
-            &cli.font,
-            layout.font_size,
-            layout.margin_h,
-            layout.margin_v,
-            &highlight_bgr,
-        );
-        let srt_text = build_srt(&chunks);
-
-        let ass_path = work_dir.join(format!("captions_{lang_tag}.ass"));
-        std::fs::write(&ass_path, &ass_text)?;
-
-        let srt_path = out_dir.join(format!("{stem}_{lang_tag}.srt"));
-        std::fs::write(&srt_path, &srt_text)?;
-
-        if cli.preview_only || cli.preview_dir.is_some() {
-            let p_dir = cli
-                .preview_dir
-                .clone()
-                .unwrap_or_else(|| out_dir.join("previews"));
-            std::fs::create_dir_all(&p_dir)?;
-            for frac in [0.18_f64, 0.50, 0.82] {
-                let ts = (trimmed_info.video_duration * frac)
-                    .clamp(1.0, (trimmed_info.video_duration - 0.5).max(1.0));
-                let png = p_dir.join(format!(
-                    "{stem}_{lang_tag}_preview_{}s.png",
-                    ts.round() as u64
-                ));
-                render_preview_frame(&trimmed_path, &ass_path, ts, &png)?;
-                eprintln!("      Preview PNG -> {}", png.display());
-            }
-        }
-
-        if cli.preview_only || cli.srt_only {
-            captioned_outputs.push(CaptionedArtifact {
-                language: lang_tag.clone(),
-                video: None,
-                srt: srt_path,
-            });
-            continue;
-        }
-
-        let out_mp4 = if !multi_lang && let Some(explicit) = &cli.output {
-            explicit.clone()
-        } else if multi_lang {
-            out_dir.join(format!("{stem}_{lang_tag}_cc.mp4"))
-        } else {
-            out_dir.join(format!("{stem}_cc.mp4"))
+            Camera::overview(info.width, info.height, view.0, view.1)
         };
+        let burn = match cli.burn {
+            BurnCaptions::All => true,
+            BurnCaptions::Vertical => *format != Format::Youtube,
+            BurnCaptions::None => false,
+        };
+        // One video per language when captions are part of the picture.
+        let variants: Vec<Option<&(String, TranscriptDoc)>> = if burn && !captions.is_empty() {
+            captions.iter().map(Some).collect()
+        } else {
+            vec![None]
+        };
+        for v in &variants {
+            let name = match v {
+                Some((lang, _)) if variants.len() > 1 => {
+                    format!("{stem}_{}_{lang}.mp4", format.name())
+                }
+                _ => format!("{stem}_{}.mp4", format.name()),
+            };
+            let subtitles = match v {
+                Some((lang, doc)) => {
+                    let words = extract_words(doc);
+                    let ass = build_ass(
+                        &chunk_words(&words, 5, 34, 0.40),
+                        layout.canvas_w,
+                        layout.canvas_h,
+                        &cli.font,
+                        layout.caption_size,
+                        layout.caption_margin_h,
+                        layout.caption_margin_v,
+                        &highlight,
+                    );
+                    let path = work_dir.join(format!("{}_{lang}.ass", format.name()));
+                    std::fs::write(&path, ass)?;
+                    Some(path)
+                }
+                None => None,
+            };
+            let output = out_dir.join(name);
+            if output == input {
+                bail!("{} would overwrite the recording", output.display());
+            }
+            targets.push(Target {
+                layout: layout.clone(),
+                camera: camera.clone(),
+                subtitles,
+                output,
+            });
+        }
+    }
 
-        eprintln!(
-            "      Burning {} captions ({} chunks) -> {}...",
-            lang_tag,
-            chunks.len(),
-            out_mp4.display()
-        );
-        burn_ass(
-            &trimmed_path,
-            &ass_path,
-            &out_mp4,
-            &trimmed_info,
-            encoder,
-            cli.bitrate.as_deref(),
+    eprintln!("[5/5] Rendering {} video(s)", targets.len());
+    let job = RenderJob {
+        input: &input,
+        info: &info,
+        timeline: &timeline,
+        audio: audio.as_deref(),
+        work_dir: &work_dir,
+        fps: cli.fps,
+        crf: cli.crf,
+    };
+    render(&job, &targets)?;
+
+    let mut videos = Vec::new();
+    for t in &targets {
+        let qa = verify_output(
+            &t.output,
+            &Expected {
+                layout: &t.layout,
+                duration: timeline.duration(),
+                has_audio: audio.is_some(),
+                lufs: (cli.denoise != DenoiseMode::Off).then_some(cli.lufs),
+            },
         )?;
-
-        let qa = verify_output(&out_mp4, Some(&srt_path), cli.denoise, cli.lufs)?;
-        qa_results.push(qa);
-        captioned_outputs.push(CaptionedArtifact {
-            language: lang_tag.clone(),
-            video: Some(out_mp4),
-            srt: srt_path,
-        });
+        print_qa(&qa);
+        videos.push(qa);
+    }
+    for s in &subtitles {
+        eprintln!("      subtitles {}", s.display());
     }
 
-    // =========================================================================
-    // Stage 7: QA Gate Summary
-    // =========================================================================
-    if !qa_results.is_empty() {
-        eprintln!("[7/7] QA Verification Gate:");
-        print_qa_summary(&qa_results);
-    }
-
+    let problems: Vec<String> = videos
+        .iter()
+        .flat_map(|q| {
+            q.warnings
+                .iter()
+                .map(|w| format!("{}: {w}", q.path.display()))
+        })
+        .collect();
     if cli.json_report {
-        let report = PipelineReport {
+        let report = Report {
             input,
-            source_duration: src_info.video_duration,
-            vfr_normalized,
-            audio_before,
-            audio_after,
-            edit_plan,
-            layout: Some(layout),
-            trimmed_output: cli.keep_trimmed.then_some(trimmed_path),
-            captioned_outputs,
-            qa_results: qa_results.clone(),
+            edit_plan: plan,
+            videos,
+            subtitles,
         };
         println!("{}", serde_json::to_string_pretty(&report)?);
     }
-
-    let failed: Vec<&QaResult> = qa_results.iter().filter(|q| !q.passed).collect();
-    if !failed.is_empty() && !cli.allow_qa_warn {
-        let msgs: Vec<String> = failed
-            .iter()
-            .flat_map(|q| q.warnings.iter().cloned())
-            .collect();
-        bail!("QA gate failed: {}", msgs.join("; "));
+    if !problems.is_empty() && !cli.allow_qa_warn {
+        bail!("Quality checks failed: {}", problems.join("; "));
     }
-
-    let _ = ffmpeg::has_videotoolbox; // keep utility exported cleanly
     Ok(())
 }
 
-fn print_qa_summary(results: &[QaResult]) {
-    for r in results {
-        let badge = if r.passed { "PASS" } else { "WARN" };
-        eprintln!(
-            "      [{badge}] {} | dur={:.2}s | A/V drift={:.1}ms | CFR={} | {:.1} LUFS (peak {:.1} dBFS) | cues={:?}",
-            r.path.display(),
-            r.video_duration,
-            r.av_drift_ms,
-            r.is_cfr,
-            r.loudness.integrated_lufs,
-            r.loudness.true_peak_dbfs,
-            r.srt_cues
-        );
-        for w in &r.warnings {
-            eprintln!("        ! {w}");
+struct Stage<'a> {
+    cli: &'a Cli,
+    work_dir: &'a Path,
+    llm: Option<&'a OllamaCloudClient>,
+    transcriber: &'a dyn Transcriber,
+}
+
+impl Stage<'_> {
+    /// Transcripts are cached by content, so a changed cut never reuses an old one.
+    fn transcribe(&self, wav: &Path, mode: TranscribeMode) -> Result<TranscriptDoc> {
+        let mut key = Sha256::new();
+        key.update(std::fs::read(wav)?);
+        key.update(format!(
+            "{mode:?}|{}|{}",
+            self.cli.lang, self.cli.whisper_model
+        ));
+        let id: String = key.finalize()[..8]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let json = self.work_dir.join(format!("transcript_{id}.json"));
+        self.transcriber
+            .transcribe(wav, &json, Some(&self.cli.lang), mode)
+    }
+
+    fn speech_ranges(&self, wav: &Path, duration: f64) -> Vec<(f64, f64)> {
+        self.transcriber
+            .speech_ranges(wav, self.work_dir)
+            .unwrap_or_else(|e| {
+                eprintln!("      WARN: voice detection failed ({e:#}); assuming speech throughout");
+                vec![(0.0, duration)]
+            })
+    }
+
+    fn plan_cuts(
+        &self,
+        voice: Option<&PcmAudio>,
+        speech: &[(f64, f64)],
+        track: &ActivityTrack,
+        info: &MediaInfo,
+    ) -> Result<EditPlan> {
+        eprintln!("[3/5] Planning cuts");
+        let cli = self.cli;
+        let mut candidates = Vec::new();
+        match voice {
+            Some(v) => {
+                let profile = measure_audio_profile(v);
+                if !cli.no_silence_trim {
+                    let threshold = (profile.noise_floor_db + 8.0).clamp(-42.0, -32.0);
+                    candidates = silence_candidates(
+                        &detect_silences_pcm(v, threshold, cli.min_silence),
+                        info.video_duration,
+                        cli.pad_before,
+                        cli.pad_after,
+                        // A face in fast motion looks wrong, so those pauses are cut instead.
+                        |a, b| match track.includes_camera() {
+                            true => 0.0,
+                            false => track.changed_share(a, b),
+                        },
+                    );
+                }
+                if !cli.no_fillers {
+                    let wav = self.work_dir.join("voice_for_probe.wav");
+                    write_wav(&wav, v)?;
+                    let doc = self.transcribe(&wav, TranscribeMode::VerbatimProbe)?;
+                    let doc = filter_words(&doc, speech, |_| true);
+                    let words = extract_words(&doc);
+                    let spans: Vec<(f64, f64)> = words.iter().map(|w| (w.start, w.end)).collect();
+                    let islands = detect_voiced_islands(v, &spans, profile);
+                    let mut fillers =
+                        build_filler_candidates(&words, &islands, Some(v), &doc.language);
+                    self.listen_again(&wav, &doc.language, &mut fillers);
+                    self.review(&doc.text, &mut fillers);
+                    candidates.extend(fillers);
+                }
+            }
+            None if !cli.no_silence_trim => {
+                candidates = silence_candidates(
+                    &track.idle_ranges(1.5),
+                    info.video_duration,
+                    0.5,
+                    0.3,
+                    |_, _| 0.0,
+                );
+            }
+            None => {}
         }
+        Ok(EditPlan::new(
+            candidates,
+            cli.fps,
+            info.video_duration,
+            Pacing {
+                speed: cli.speed,
+                target_seconds: cli.target_seconds,
+                max_auto_speed: cli.max_auto_speed,
+                min_gap_frames: MIN_GAP_FRAMES,
+            },
+        ))
+    }
+
+    /// A sound the transcript does not explain is either a hesitation or a missed word. Transcribe
+    /// the moment with and without it and approve the cut only when no word disappears.
+    fn listen_again(&self, wav: &Path, lang: &str, fillers: &mut [CutCandidate]) {
+        const CONTEXT: f64 = 1.5;
+        let mut sounds: Vec<&mut CutCandidate> = fillers
+            .iter_mut()
+            .filter(|c| c.kind == CutKind::VoicedIsland)
+            .collect();
+        if sounds.is_empty() {
+            return;
+        }
+        let clips: Vec<Vec<(f64, f64)>> = sounds
+            .iter()
+            .flat_map(|c| {
+                let (a, b) = ((c.start - CONTEXT).max(0.0), c.end + CONTEXT);
+                [vec![(a, b)], vec![(a, c.start), (c.end, b)]]
+            })
+            .collect();
+        let json = self.work_dir.join("second_listen.json");
+        match self.transcriber.transcribe_clips(wav, &json, lang, &clips) {
+            Ok(texts) => {
+                for (c, pair) in sounds.iter_mut().zip(texts.chunks_exact(2)) {
+                    let lost = lost_words(&pair[0], &pair[1], lang);
+                    c.approved = lost.is_empty();
+                    c.reason = if lost.is_empty() {
+                        "hesitation, no word lost".into()
+                    } else {
+                        format!("would lose \"{}\"", lost.join(" "))
+                    };
+                }
+            }
+            Err(e) => eprintln!("      WARN: second listen failed ({e:#}); keeping unclear sounds"),
+        }
+    }
+
+    fn review(&self, transcript: &str, fillers: &mut [CutCandidate]) {
+        // The model only reads, so it has no say over sounds missing from the transcript.
+        let spoken: Vec<CutCandidate> = fillers
+            .iter()
+            .filter(|c| c.kind != CutKind::VoicedIsland)
+            .cloned()
+            .collect();
+        let Some(llm) = self.llm.filter(|_| !spoken.is_empty()) else {
+            return;
+        };
+        match llm.judge_cuts(transcript, &spoken) {
+            Ok(decisions) => {
+                for d in decisions {
+                    if let Some(c) = fillers
+                        .iter_mut()
+                        .find(|c| c.id == d.id && c.kind != CutKind::VoicedIsland)
+                    {
+                        c.approved = d.action.eq_ignore_ascii_case("cut");
+                        if !d.reason.is_empty() {
+                            c.reason = d.reason;
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("      WARN: cut review failed ({e:#}); cutting only certain fillers")
+            }
+        }
+    }
+
+    fn final_audio(&self, voice: &PcmAudio, plan: &EditPlan) -> Result<PathBuf> {
+        let cut = self.work_dir.join("voice_cut.wav");
+        let fps = Ratio::from_integer(plan.fps as i64);
+        write_wav(
+            &cut,
+            &cut_audio_with_fades(voice, &plan.spans, fps, FADE_MS),
+        )?;
+        let sped = self.work_dir.join("voice_sped.wav");
+        change_tempo(&cut, &sped, plan.speed)?;
+        if self.cli.denoise == DenoiseMode::Off {
+            return Ok(sped);
+        }
+        let out = self.work_dir.join("voice_final.wav");
+        normalize_loudness(
+            &sped,
+            &out,
+            self.work_dir,
+            self.cli.lufs,
+            self.cli.true_peak,
+        )?;
+        Ok(out)
+    }
+
+    fn captions(&self, audio: &Path) -> Result<Vec<(String, TranscriptDoc)>> {
+        let cli = self.cli;
+        let speech = self.speech_ranges(audio, f64::MAX);
+        let doc = self.transcribe(audio, TranscribeMode::CleanCaption)?;
+        let mut doc = filter_words(&doc, &speech, |w| !is_filler_sound(w, &doc.language));
+        if extract_words(&doc).is_empty() {
+            eprintln!("      No words recognised; rendering without captions");
+            return Ok(Vec::new());
+        }
+        let source = if cli.lang.is_empty() || cli.lang.eq_ignore_ascii_case("auto") {
+            doc.language.clone()
+        } else {
+            cli.lang.clone()
+        };
+        if let Some(llm) = self.llm {
+            match llm.proofread_transcript(&doc) {
+                Ok(d) => doc = d,
+                Err(e) => {
+                    eprintln!("      WARN: proofreading failed ({e:#}); using the raw transcript")
+                }
+            }
+        }
+        if cli.langs.is_empty() {
+            return Ok(vec![(source, doc)]);
+        }
+        let mut out = Vec::new();
+        for target in cli.langs.iter().map(|l| l.trim()).filter(|l| !l.is_empty()) {
+            let d = if same_language(&source, target) {
+                doc.clone()
+            } else {
+                let llm = self
+                    .llm
+                    .context("Translating captions needs a language model (remove --no-llm)")?;
+                eprintln!("      Translating captions {source} -> {target}");
+                llm.translate_transcript(&doc, &source, target, 15)?
+            };
+            out.push((target.to_string(), d));
+        }
+        Ok(out)
+    }
+}
+
+/// Keep only what plays in the first `seconds` of output.
+fn truncate_plan(plan: &mut EditPlan, seconds: f64) {
+    let end = plan
+        .timeline()
+        .source_at(seconds.max(1.0).min(plan.projected_duration - 1e-6));
+    let limit = (end * plan.fps as f64).round() as u64;
+    plan.spans.retain(|s| s.start < limit);
+    if let Some(s) = plan.spans.last_mut() {
+        s.end = s.end.min(limit).max(s.start + 1);
+    }
+    plan.projected_duration = plan.timeline().duration();
+}
+
+fn print_plan(plan: &EditPlan) {
+    let count = |k: fn(&CutKind) -> bool| {
+        plan.candidates
+            .iter()
+            .filter(|c| c.approved && k(&c.kind))
+            .count()
+    };
+    eprintln!(
+        "      {:.1}s -> {:.1}s at {:.2}x: {} silences cut, {} waits fast-forwarded, {} fillers cut",
+        plan.source_duration,
+        plan.projected_duration,
+        plan.speed,
+        count(|k| *k == CutKind::Silence),
+        count(|k| *k == CutKind::FastForward),
+        count(|k| !matches!(k, CutKind::Silence | CutKind::FastForward)),
+    );
+    for c in &plan.candidates {
+        if c.kind == CutKind::Silence {
+            continue;
+        }
+        eprintln!(
+            "        [{}] {:7.2}s-{:7.2}s {} ({})",
+            if c.approved { "x" } else { " " },
+            c.start,
+            c.end,
+            c.token,
+            c.reason
+        );
+    }
+}
+
+fn print_qa(q: &QaResult) {
+    let audio = match (&q.loudness, q.av_drift_ms) {
+        (Some(l), Some(d)) => format!(
+            "{:.1} LUFS, peak {:.1} dBFS, A/V {d:.0} ms",
+            l.integrated_lufs, l.true_peak_dbfs
+        ),
+        _ => "no audio".into(),
+    };
+    eprintln!(
+        "      [{}] {} ({}x{}, {:.1}s, {audio})",
+        if q.warnings.is_empty() { "ok" } else { "!!" },
+        q.path.display(),
+        q.width,
+        q.height,
+        q.duration
+    );
+    for w in &q.warnings {
+        eprintln!("           {w}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn regional_targets_are_translated_but_plain_ones_are_not() {
+        assert!(same_language("pt", "pt"));
+        assert!(same_language("pt-BR", "pt"));
+        assert!(!same_language("en", "en-CA"));
+        assert!(!same_language("pt", "en"));
+    }
+
+    #[test]
+    fn preview_keeps_only_the_start() {
+        let pacing = Pacing {
+            speed: 1.25,
+            target_seconds: 0.0,
+            max_auto_speed: 1.25,
+            min_gap_frames: 4,
+        };
+        let mut plan = EditPlan::new(Vec::new(), 30, 100.0, pacing);
+        truncate_plan(&mut plan, 10.0);
+        assert!((plan.projected_duration - 10.0).abs() < 0.05);
     }
 }

@@ -1,20 +1,21 @@
 [package]
 name = "vidpolish"
-version = "0.1.2"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.85"
-description = "Single-command video optimization pipeline: neural RNNoise, zero-pumping linear loudness, hybrid acoustic+Ollama Cloud filler/silence cutting, speedup, vision-guided captions, translation, and QA verification"
+description = "Turn one screen recording into a YouTube (16:9) and a LinkedIn (vertical) video: neural denoise, silence and filler cutting, activity-following camera, captions and QA"
 license = "MIT"
 repository = "https://github.com/w3b3/vidpolish"
 
 [dependencies]
 anyhow = "1"
-base64 = "0.22"
 clap = { version = "4.5", features = ["derive", "env"] }
+fast_image_resize = "6"
 num-rational = "0.4"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 tempfile = "3"
 
 [dev-dependencies]

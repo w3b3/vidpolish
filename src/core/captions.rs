@@ -1,21 +1,11 @@
-use crate::cli::CaptionPreset;
 use crate::core::cuts::WordToken;
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 const COLOR_WHITE: &str = "&H00FFFFFF&";
 const COLOR_OUTLINE: &str = "&H001A1008&"; // Deep navy-black (#08101A)
 const COLOR_SHADOW: &str = "&H80060A12&"; // Soft dark navy shadow
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct CaptionLayout {
-    pub layout_name: String,
-    pub margin_v: u32,
-    pub margin_h: u32,
-    pub font_size: u32,
-    pub highlight_hex: String,
-    pub reason: String,
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TranscriptSegment {
@@ -72,6 +62,60 @@ pub fn ass_escape(text: &str) -> String {
     text.replace('\\', "\\\\")
         .replace('{', "\\{")
         .replace('}', "\\}")
+}
+
+/// Remove segments "heard" mostly where nobody speaks (Whisper invents "Thank you." on noise) and
+/// words rejected by `keep`, then rebuild the segment texts.
+pub fn filter_words(
+    doc: &TranscriptDoc,
+    speech: &[(f64, f64)],
+    keep: impl Fn(&str) -> bool,
+) -> TranscriptDoc {
+    const SLACK: f64 = 0.2;
+    let spoken = |w: &WordToken| {
+        speech
+            .iter()
+            .any(|(a, b)| w.end > a - SLACK && w.start < b + SLACK)
+    };
+    let segments: Vec<TranscriptSegment> = doc
+        .segments
+        .iter()
+        .filter_map(|seg| {
+            let one = TranscriptDoc {
+                segments: vec![seg.clone()],
+                ..doc.clone()
+            };
+            let heard = extract_words(&one);
+            if heard.iter().filter(|w| spoken(w)).count() * 3 < heard.len() * 2 {
+                return None;
+            }
+            let words: Vec<WordToken> = heard.into_iter().filter(|w| keep(&w.text)).collect();
+            Some(TranscriptSegment {
+                id: seg.id,
+                start: words.first()?.start,
+                end: words.last()?.end,
+                text: join_words(&words),
+                words,
+            })
+        })
+        .collect();
+    TranscriptDoc {
+        language: doc.language.clone(),
+        text: segments
+            .iter()
+            .map(|s| s.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" "),
+        segments,
+    }
+}
+
+fn join_words(words: &[WordToken]) -> String {
+    words
+        .iter()
+        .map(|w| w.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Extract normalized monotonic word stream from a `TranscriptDoc`.
@@ -255,6 +299,12 @@ pub fn build_ass(
 ) -> String {
     let outline = (font_size as f64 * 0.085).clamp(3.5, 12.0);
     let shadow = (font_size as f64 * 0.055).clamp(2.0, 8.0);
+    // Anchored by the middle of a two-line block, so one-line captions do not jump.
+    let anchor = format!(
+        "\\an5\\pos({},{})",
+        width / 2,
+        height as i64 - margin_v as i64 - (font_size as f64 * 1.37) as i64
+    );
     let mut out = format!(
         "[Script Info]\n\
          ScriptType: v4.00+\n\
@@ -287,7 +337,7 @@ pub fn build_ass(
             };
             let text = format_two_lines(chunk, w_idx, highlight_bgr);
             out.push_str(&format!(
-                "Dialogue: 0,{},{},Social,,0,0,0,,{{\\blur0.8}}{text}\n",
+                "Dialogue: 0,{},{},Social,,0,0,0,,{{{anchor}\\blur0.8}}{text}\n",
                 fmt_ass_time(ev_start),
                 fmt_ass_time(ev_end)
             ));
@@ -300,10 +350,13 @@ pub fn build_srt(chunks: &[Vec<WordToken>]) -> String {
     let mut blocks = Vec::with_capacity(chunks.len());
     for (idx, chunk) in chunks.iter().enumerate() {
         let start = chunk.first().map(|w| w.start).unwrap_or(0.0);
-        let end = chunk
-            .last()
-            .map(|w| w.end.max(start + 0.2))
-            .unwrap_or(start + 0.2);
+        let next = chunks
+            .get(idx + 1)
+            .and_then(|c| c.first())
+            .map_or(f64::INFINITY, |w| w.start);
+        let end = chunk.last().map_or(start, |w| w.end);
+        // Hold short cues for a readable second, without running into the next one.
+        let end = end.max(start + 1.0).min(next).max(start + 0.2);
         let text = chunk
             .iter()
             .map(|w| w.text.as_str())
@@ -314,77 +367,128 @@ pub fn build_srt(chunks: &[Vec<WordToken>]) -> String {
             idx + 1,
             fmt_srt_time(start),
             fmt_srt_time(end),
-            text
+            wrap_srt(&text)
         ));
     }
     blocks.join("\n")
 }
 
-/// Deterministic layout presets scaled proportionally to frame dimensions.
-pub fn preset_layout(preset: CaptionPreset, width: u32, height: u32) -> CaptionLayout {
-    let scale_w = width as f64 / 1080.0;
-    let scale_h = height as f64 / 1350.0;
-    let effective = match preset {
-        CaptionPreset::Auto => {
-            let ratio = width as f64 / height.max(1) as f64;
-            if ratio > 1.2 {
-                CaptionPreset::Landscape16x9
-            } else if ratio > 0.72 {
-                CaptionPreset::Linkedin4x5
-            } else {
-                CaptionPreset::Reels9x16
+/// Group words into subtitle-file cues: up to two lines of 42 characters, broken at sentence ends
+/// and pauses. Burned-in captions use much shorter chunks.
+pub fn chunk_for_srt(words: &[WordToken]) -> Vec<Vec<WordToken>> {
+    const MAX_CHARS: usize = 84;
+    let mut out: Vec<Vec<WordToken>> = Vec::new();
+    let mut cur: Vec<WordToken> = Vec::new();
+    for w in words {
+        if let (Some(first), Some(last)) = (cur.first(), cur.last()) {
+            let chars: usize = cur.iter().map(|x| x.text.chars().count() + 1).sum();
+            let ends = last.text.ends_with(['.', '!', '?', '…']);
+            if chars + w.text.chars().count() > MAX_CHARS
+                || w.end - first.start > 6.0
+                || w.start - last.end > 0.8
+                || (ends && last.end - first.start >= 1.2)
+            {
+                out.push(std::mem::take(&mut cur));
             }
         }
-        other => other,
-    };
+        cur.push(w.clone());
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
 
-    match effective {
-        CaptionPreset::IosSim => CaptionLayout {
-            layout_name: "ios_simulator".into(),
-            margin_v: ((height as f64 * 0.015).round() as u32).clamp(20, 48),
-            margin_h: ((width as f64 * 0.05).round() as u32).clamp(36, 80),
-            font_size: ((width as f64 * 0.048).round() as u32).clamp(36, 62),
-            highlight_hex: "#34D399".into(),
-            reason: "iOS Simulator lower black bezel safe zone".into(),
-        },
-        CaptionPreset::Linkedin4x5 => CaptionLayout {
-            layout_name: "linkedin_4x5".into(),
-            margin_v: (195.0 * scale_h).round() as u32,
-            margin_h: (72.0 * scale_w).round() as u32,
-            font_size: ((66.0 * scale_w).round() as u32).clamp(40, 84),
-            highlight_hex: "#38BDF8".into(),
-            reason: "4:5 LinkedIn frame safe zone above 135px footer".into(),
-        },
-        CaptionPreset::Reels9x16 => CaptionLayout {
-            layout_name: "reels_9x16".into(),
-            margin_v: ((height as f64 * 0.14).round() as u32).clamp(160, 320),
-            margin_h: ((width as f64 * 0.065).round() as u32).clamp(44, 96),
-            font_size: ((width as f64 * 0.056).round() as u32).clamp(40, 72),
-            highlight_hex: "#38BDF8".into(),
-            reason: "9:16 vertical safe zone above platform chrome".into(),
-        },
-        CaptionPreset::Landscape16x9 | CaptionPreset::Auto => CaptionLayout {
-            layout_name: "landscape_16x9".into(),
-            margin_v: ((height as f64 * 0.075).round() as u32).clamp(48, 240),
-            margin_h: ((width as f64 * 0.08).round() as u32).clamp(64, 320),
-            font_size: ((height as f64 * 0.052).round() as u32).clamp(42, 140),
-            highlight_hex: "#38BDF8".into(),
-            reason: "16:9 standard lower-third safe zone".into(),
-        },
+fn wrap_srt(text: &str) -> String {
+    let n = text.chars().count();
+    if n <= 42 {
+        return text.to_string();
+    }
+    let best = text
+        .char_indices()
+        .enumerate()
+        .filter(|(_, (_, c))| *c == ' ')
+        .min_by_key(|(i, _)| i.abs_diff(n / 2))
+        .map(|(_, (byte, _))| byte);
+    match best {
+        Some(b) => format!("{}\n{}", &text[..b], &text[b + 1..]),
+        None => text.to_string(),
     }
 }
 
-/// Clamp LLM/Vision-suggested layout values into safe physical bounds so ASS rendering never breaks.
-pub fn clamp_layout(mut layout: CaptionLayout, width: u32, height: u32) -> CaptionLayout {
-    let min_font = ((height as f64 * 0.025).round() as u32).max(28);
-    let max_font = ((height as f64 * 0.085).round() as u32).max(64);
-    layout.margin_v = layout.margin_v.clamp(16, (height / 2).max(32));
-    layout.margin_h = layout.margin_h.clamp(24, (width / 5).max(40));
-    layout.font_size = layout.font_size.clamp(min_font, max_font);
-    if hex_to_ass_bgr(&layout.highlight_hex, "00").is_err() {
-        layout.highlight_hex = "#38BDF8".to_string();
+/// Give corrected text the original word timings. Words that survived the correction keep theirs;
+/// changed ones share the gap between their neighbours.
+pub fn realign_words(old: &[WordToken], corrected: &str, start: f64, end: f64) -> Vec<WordToken> {
+    let new: Vec<&str> = corrected.split_whitespace().collect();
+    if old.is_empty() || new.is_empty() {
+        return project_word_timestamps(corrected, start, end);
     }
-    layout
+    if old.len() == new.len() {
+        return old
+            .iter()
+            .zip(&new)
+            .map(|(w, t)| WordToken {
+                text: (*t).to_string(),
+                ..w.clone()
+            })
+            .collect();
+    }
+    let norm = |s: &str| -> String {
+        s.chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect()
+    };
+    let a: Vec<String> = old.iter().map(|w| norm(&w.text)).collect();
+    let b: Vec<String> = new.iter().map(|w| norm(w)).collect();
+    // Longest common subsequence.
+    let mut lcs = vec![vec![0u32; b.len() + 1]; a.len() + 1];
+    for i in (0..a.len()).rev() {
+        for j in (0..b.len()).rev() {
+            lcs[i][j] = if a[i] == b[j] {
+                lcs[i + 1][j + 1] + 1
+            } else {
+                lcs[i + 1][j].max(lcs[i][j + 1])
+            };
+        }
+    }
+    let mut anchor: HashMap<usize, usize> = HashMap::new();
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        if a[i] == b[j] {
+            anchor.insert(j, i);
+            i += 1;
+            j += 1;
+        } else if lcs[i + 1][j] >= lcs[i][j + 1] {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    let mut out: Vec<WordToken> = Vec::with_capacity(new.len());
+    let mut j = 0;
+    while j < new.len() {
+        if let Some(&i) = anchor.get(&j) {
+            out.push(WordToken {
+                text: new[j].to_string(),
+                ..old[i].clone()
+            });
+            j += 1;
+            continue;
+        }
+        let stop = (j..new.len())
+            .find(|k| anchor.contains_key(k))
+            .unwrap_or(new.len());
+        let from = out.last().map_or(start.min(old[0].start), |w| w.end);
+        let to = anchor.get(&stop).map_or(end, |&i| old[i].start);
+        out.extend(project_word_timestamps(
+            &new[j..stop].join(" "),
+            from,
+            to.max(from),
+        ));
+        j = stop;
+    }
+    out
 }
 
 #[cfg(test)]
@@ -417,6 +521,61 @@ mod tests {
             assert!(ws[i].start >= ws[i - 1].start);
             assert!(ws[i].end > ws[i].start);
         }
+    }
+
+    #[test]
+    fn proofreading_keeps_timing_of_untouched_words() {
+        let old: Vec<WordToken> = ["I", "use", "the", "get", "hub", "report", "today"]
+            .iter()
+            .enumerate()
+            .map(|(i, t)| WordToken {
+                text: (*t).into(),
+                start: i as f64,
+                end: i as f64 + 0.5,
+            })
+            .collect();
+        let new = realign_words(&old, "I used the GitHub report today.", 0.0, 6.5);
+        let at = |t: &str| new.iter().find(|w| w.text == t).unwrap().clone();
+        assert_eq!(new.len(), 6);
+        assert_eq!(at("the").start, 2.0);
+        assert_eq!(at("report").start, 5.0);
+        assert_eq!(at("today.").end, 6.5);
+        let gh = at("GitHub");
+        assert!(gh.start >= 2.5 && gh.end <= 5.0, "{gh:?}");
+    }
+
+    #[test]
+    fn invented_and_filler_words_are_removed() {
+        let segment = |id, text: &str, start, end| TranscriptSegment {
+            id,
+            start,
+            end,
+            text: text.into(),
+            words: project_word_timestamps(text, start, end),
+        };
+        let doc = TranscriptDoc {
+            language: "en".into(),
+            text: String::new(),
+            segments: vec![
+                segment(0, "So uh here it is", 0.0, 2.0),
+                segment(1, "Thank you.", 9.0, 10.0),
+            ],
+        };
+        let out = filter_words(&doc, &[(0.0, 2.1)], |w| w != "uh");
+        assert_eq!(out.text, "So here it is");
+        assert_eq!(out.segments.len(), 1);
+    }
+
+    #[test]
+    fn srt_cues_are_sentence_sized_and_wrapped() {
+        let text =
+            "This is a first sentence that is reasonably long for one cue. Then another one.";
+        let words = project_word_timestamps(text, 0.0, 5.0);
+        let cues = chunk_for_srt(&words);
+        assert_eq!(cues.len(), 2);
+        let srt = build_srt(&cues);
+        let longest = srt.lines().map(|l| l.chars().count()).max().unwrap();
+        assert!(longest <= 42, "{srt}");
     }
 
     #[test]
